@@ -1,8 +1,8 @@
 import "dotenv/config";
 import { createApp } from "./app.js";
-import { refreshToolCatalog } from "./catalog.js";
-import { config } from "./config.js";
-import { runtimePool } from "./db.js";
+import { config } from "./config/index.js";
+import { runtimePool } from "./database/index.js";
+import { refreshToolCatalog } from "./modules/tools/catalog-service.js";
 
 const settings = config();
 const app = createApp();

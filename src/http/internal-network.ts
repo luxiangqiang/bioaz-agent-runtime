@@ -1,6 +1,6 @@
 import type { NextFunction, Request, Response } from "express";
 import { z } from "zod";
-import { config } from "./config.js";
+import { config } from "../config/index.js";
 
 export const internalHeader = {
   userId: "x-bioaz-user-id",

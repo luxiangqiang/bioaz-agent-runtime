@@ -1,5 +1,5 @@
 import { Pool, type PoolClient, type QueryResultRow } from "pg";
-import { config } from "./config.js";
+import { config } from "../config/index.js";
 
 export const runtimePool = new Pool({ connectionString: config().DATABASE_URL, max: 15 });
 

@@ -1,8 +1,8 @@
 import { z } from "zod";
-import { config } from "./config.js";
-import { query, transaction } from "./db.js";
-import { AppError } from "./errors.js";
-import { internalRuntimeHeaders } from "./internal-network.js";
+import { config } from "../../config/index.js";
+import { query, transaction } from "../../database/index.js";
+import { internalRuntimeHeaders } from "../../http/internal-network.js";
+import { AppError } from "../../shared/errors.js";
 
 export const catalogItemSchema = z.object({
   key: z.string().min(1),

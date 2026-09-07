@@ -1,8 +1,8 @@
 import { z } from "zod";
-import { config } from "./config.js";
-import { query, transaction } from "./db.js";
-import { AppError, notFound } from "./errors.js";
-import { refreshToolCatalog } from "./catalog.js";
+import { config } from "../../config/index.js";
+import { query, transaction } from "../../database/index.js";
+import { AppError, notFound } from "../../shared/errors.js";
+import { refreshToolCatalog } from "../tools/catalog-service.js";
 
 export const agentInputSchema = z.object({
   name: z.string().trim().min(1).max(100),

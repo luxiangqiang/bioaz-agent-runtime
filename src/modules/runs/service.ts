@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { loadAgentVersion, assertAgentRunnable } from "./agents.js";
-import { executeDeepAgent } from "./agent-runner.js";
-import { config } from "./config.js";
-import { runRequestSchema } from "./contracts.js";
-import { withUser } from "./db.js";
-import { AppError, notFound } from "./errors.js";
-import { loadThreadForRun } from "./threads.js";
+import { config } from "../../config/index.js";
+import { withUser } from "../../database/index.js";
+import { runRequestSchema } from "../../shared/contracts.js";
+import { AppError, notFound } from "../../shared/errors.js";
+import { assertAgentRunnable, loadAgentVersion } from "../agents/service.js";
+import { executeDeepAgent } from "../execution/deep-agent-runner.js";
+import { loadThreadForRun } from "../threads/service.js";
 
 export type RunEvent =
   | { type: "run.started"; runId: string }

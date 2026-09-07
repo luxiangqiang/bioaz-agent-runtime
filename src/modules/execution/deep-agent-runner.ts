@@ -1,9 +1,9 @@
 import { MultiServerMCPClient } from "@langchain/mcp-adapters";
 import { ChatOpenAI } from "@langchain/openai";
 import { createDeepAgent } from "deepagents";
-import { config } from "./config.js";
-import type { AgentRuntimeConfig } from "./agents.js";
-import { internalMcpHeaders } from "./internal-network.js";
+import { config } from "../../config/index.js";
+import { internalMcpHeaders } from "../../http/internal-network.js";
+import type { AgentRuntimeConfig } from "../agents/service.js";
 
 export type StoredMessage = { role: "user" | "assistant" | "tool"; content: { text?: string } };
 

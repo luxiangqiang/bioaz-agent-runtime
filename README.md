@@ -6,6 +6,8 @@ Express 5 + TypeScript execution service for the BioAZ Deep Agents MVP. Runtime 
 
 Shared terminology and cross-service ADRs are maintained by the Web repository: [`../bioaz-agent-web/CONTEXT.md`](../bioaz-agent-web/CONTEXT.md) and [`../bioaz-agent-web/docs/adr`](../bioaz-agent-web/docs/adr). Runtime-specific decisions live in [docs/adr](./docs/adr).
 
+Runtime is organized as a modular monolith: business capabilities live under `src/modules/<domain>/`, while configuration, database access, internal HTTP trust and shared contracts live under `src/config`, `src/database`, `src/http` and `src/shared`. Only the application composition and process entrypoints remain directly under `src`.
+
 ## Local start
 
 Start PostgreSQL and migrate Web first, then:

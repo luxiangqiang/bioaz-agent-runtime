@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { query, transaction } from "./db.js";
-import { AppError, notFound } from "./errors.js";
+import { query, transaction } from "../../database/index.js";
+import { AppError, notFound } from "../../shared/errors.js";
 
 export const skillInputSchema = z.object({
   name: z.string().trim().min(1).max(100),

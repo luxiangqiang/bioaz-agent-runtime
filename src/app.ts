@@ -1,14 +1,14 @@
 import express from "express";
 import helmet from "helmet";
-import { listAdminAgents, createAgent, updateAgent, publishAgent, listPublishedAgents } from "./agents.js";
-import { refreshToolCatalog, listToolCatalog } from "./catalog.js";
-import { config } from "./config.js";
-import { runRequestSchema } from "./contracts.js";
-import { errorMiddleware } from "./errors.js";
-import { cancelRun, runThread, type RunEvent } from "./runs.js";
-import { createSkill, listSkills, publishSkill, updateSkill } from "./skills.js";
-import { createThread, deleteThread, getThread, listThreads } from "./threads.js";
-import { adminOnly, internalIdentityMiddleware } from "./internal-network.js";
+import { config } from "./config/index.js";
+import { adminOnly, internalIdentityMiddleware } from "./http/internal-network.js";
+import { createAgent, listAdminAgents, listPublishedAgents, publishAgent, updateAgent } from "./modules/agents/service.js";
+import { cancelRun, runThread, type RunEvent } from "./modules/runs/service.js";
+import { createSkill, listSkills, publishSkill, updateSkill } from "./modules/skills/service.js";
+import { createThread, deleteThread, getThread, listThreads } from "./modules/threads/service.js";
+import { listToolCatalog, refreshToolCatalog } from "./modules/tools/catalog-service.js";
+import { runRequestSchema } from "./shared/contracts.js";
+import { errorMiddleware } from "./shared/errors.js";
 
 function sendEvent(response: express.Response, event: RunEvent) {
   if (response.destroyed || response.writableEnded) return;
@@ -23,7 +23,7 @@ export function createApp(): express.Express {
   app.get("/healthz", (_req, res) => res.json({ status: "ok" }));
   app.get("/readyz", async (_req, res, next) => {
     try {
-      const { runtimePool } = await import("./db.js");
+      const { runtimePool } = await import("./database/index.js");
       await runtimePool.query("SELECT 1");
       res.json({ status: "ready" });
     } catch (error) { next(error); }

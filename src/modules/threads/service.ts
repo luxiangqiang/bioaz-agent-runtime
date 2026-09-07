@@ -1,6 +1,6 @@
 import { z } from "zod";
-import { withUser } from "./db.js";
-import { AppError, notFound } from "./errors.js";
+import { withUser } from "../../database/index.js";
+import { AppError, notFound } from "../../shared/errors.js";
 
 const createThreadSchema = z.object({ agentId: z.string().uuid() });
 

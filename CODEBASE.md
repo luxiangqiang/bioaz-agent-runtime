@@ -1,6 +1,6 @@
 # BioAZ Agent Runtime 技术架构与协作开发指南
 
-> 面向 Runtime、工具集成和平台联调开发者。依据 2026-09-06 当前工作区源码、SQL 迁移、已安装 SDK 和测试编写；不是线上部署验收报告。
+> 面向 Runtime、工具集成和平台联调开发者。依据 2026-09-07 当前工作区源码、SQL 迁移、已安装 SDK 和测试编写；不是线上部署验收报告。
 > 本文中的代码路径均相对本仓库根目录。配套阅读：[Web 技术架构](../bioaz-agent-web/CODEBASE.md)、[统一术语](../bioaz-agent-web/CONTEXT.md)。
 
 维护约定见 [AGENTS.md](./AGENTS.md)：每次功能开发、修复或重构都检查本文；影响跨服务行为时同时检查两份架构文档，在同一任务中完成必要更新，并报告验证情况。
@@ -29,22 +29,24 @@ Web 发来“当前用户在某个会话里说了一句话”，Runtime 自己�
 ```mermaid
 flowchart LR
   W[Web：身份和界面] --> A[app.ts：HTTP、权限、SSE]
-  A --> C[agents.ts / skills.ts：配置和发布]
-  A --> T[threads.ts：用户会话]
-  A --> R[runs.ts：执行生命周期]
+  A --> C[modules/agents + skills：配置和发布]
+  A --> T[modules/threads：用户会话]
+  A --> R[modules/runs：执行生命周期]
   C --> D[(runtime_db)]
   T --> D
   R --> D
-  R --> E[agent-runner.ts：SDK 装配]
+  R --> E[modules/execution：SDK 装配]
   E --> M[OpenAI 兼容模型]
   E -->|MCP| WT[Web：工具实现]
-  C --> CAT[catalog.ts：工具目录投影]
+  C --> CAT[modules/tools：工具目录投影]
   CAT -->|HTTP| WT
 ```
 
+Web 侧实现入口现位于 `src/lib/services/`：[Catalog](../bioaz-agent-web/src/lib/services/tools/catalog.ts)、[MCP](../bioaz-agent-web/src/lib/services/tools/mcp.ts)、[BFF 代理](../bioaz-agent-web/src/lib/services/runtime/proxy.ts)。Web 的 Server Action 仍位于 `src/actions/`；此次目录迁移不改变 Runtime 的 HTTP、身份头或 MCP 合同。
+
 Runtime 不负责浏览器登录、密码、User 管理和工具实现代码，不直接访问 `web_db`。它接受 Web 的可信身份头，使用自身数据库保存业务配置和用户内容；调用工具时，再把 Run 的 scope 发送给 Web MCP。
 
-当前是一个 Express 进程内的模块化服务，尚未拆成队列、Worker、调度器或工作流服务。`runs.ts` 控制生命周期，Deep Agents 负责模型和工具循环；是否允许使用某个 Agent、用户能读哪些会话、结果何时落库由平台代码与 SQL 决定。
+当前是一个 Express 进程内的模块化服务，尚未拆成队列、Worker、调度器或工作流服务。`modules/runs/service.ts` 控制生命周期，Deep Agents 负责模型和工具循环；是否允许使用某个 Agent、用户能读哪些会话、结果何时落库由平台代码与 SQL 决定。
 
 ## 2. 技术栈、模块与启动顺序
 
@@ -70,18 +72,21 @@ Runtime 不负责浏览器登录、密码、User 管理和工具实现代码，�
 | --- | --- | --- |
 | [src/server.ts](./src/server.ts) | 进程入口、`shutdown` | dotenv、监听、首次 Catalog 同步、关闭连接池 |
 | [src/app.ts](./src/app.ts) | `createApp`, `sendEvent` | 路由装配、请求解析、权限链、SSE 输出 |
-| [src/internal-network.ts](./src/internal-network.ts) | `internalIdentityMiddleware`, `adminOnly`, `internalMcpHeaders` | 接收 Web 身份，生成 Catalog/MCP 请求头 |
-| [src/agents.ts](./src/agents.ts) | `publishAgent`, `loadAgentVersion`, `assertAgentRunnable` | 草稿、快照、配置缓存、Agent 启停判断 |
-| [src/skills.ts](./src/skills.ts) | `publishSkill` | 文本 Skill 草稿和不可变版本 |
-| [src/catalog.ts](./src/catalog.ts) | `refreshToolCatalog` | Web 工具目录校验和本地投影 |
-| [src/threads.ts](./src/threads.ts) | `createThread`, `getThread`, `loadThreadForRun`, `deleteThread` | 按用户读取与写入会话 |
-| [src/runs.ts](./src/runs.ts) | `runThread`, `cancelRun`, `RunEvent` | 并发控制、持久化、审计、取消、事件 |
-| [src/agent-runner.ts](./src/agent-runner.ts) | `executeDeepAgent`, `RunObserver` | 装配模型与 MCP，将 SDK 回调映射到平台 |
-| [src/contracts.ts](./src/contracts.ts) | `runRequestSchema` | Run body 的严格合同 |
-| [src/db.ts](./src/db.ts) | `query`, `transaction`, `withUser` | 连接池、事务和 RLS 上下文 |
-| [src/errors.ts](./src/errors.ts) | `AppError`, `errorMiddleware` | JSON 错误映射 |
+| [src/config/index.ts](./src/config/index.ts) | `config` | 环境变量校验和进程内配置缓存 |
+| [src/database/index.ts](./src/database/index.ts) | `query`, `transaction`, `withUser` | 连接池、事务和 RLS 上下文 |
+| [src/http/internal-network.ts](./src/http/internal-network.ts) | `internalIdentityMiddleware`, `adminOnly`, `internalMcpHeaders` | 接收 Web 身份，生成 Catalog/MCP 请求头 |
+| [src/modules/agents/service.ts](./src/modules/agents/service.ts) | `publishAgent`, `loadAgentVersion`, `assertAgentRunnable` | 草稿、快照、配置缓存、Agent 启停判断 |
+| [src/modules/skills/service.ts](./src/modules/skills/service.ts) | `publishSkill` | 文本 Skill 草稿和不可变版本 |
+| [src/modules/tools/catalog-service.ts](./src/modules/tools/catalog-service.ts) | `refreshToolCatalog` | Web 工具目录校验和本地投影 |
+| [src/modules/threads/service.ts](./src/modules/threads/service.ts) | `createThread`, `getThread`, `loadThreadForRun`, `deleteThread` | 按用户读取与写入会话 |
+| [src/modules/runs/service.ts](./src/modules/runs/service.ts) | `runThread`, `cancelRun`, `RunEvent` | 并发控制、持久化、审计、取消、事件 |
+| [src/modules/execution/deep-agent-runner.ts](./src/modules/execution/deep-agent-runner.ts) | `executeDeepAgent`, `RunObserver` | 装配模型与 MCP，将 SDK 回调映射到平台 |
+| [src/shared/contracts.ts](./src/shared/contracts.ts) | `runRequestSchema` | Run body 的严格合同 |
+| [src/shared/errors.ts](./src/shared/errors.ts) | `AppError`, `errorMiddleware` | JSON 错误映射 |
 
-模块之间没有独立 RPC。路由直接调用函数，函数使用参数化 SQL；数据库实体没有 ORM model 层。修改一个行为时，优先沿入口函数追踪到 SQL 和 observer，而不是增加无依据的抽象层。
+目录约定如下：`app.ts` 和 `server.ts` 只做组合与启动；业务能力进入 `modules/<业务>/`；配置、数据库和 HTTP 信任边界分别进入 `config/`、`database/`、`http/`；无业务归属的合同和错误进入 `shared/`。新增业务时优先建立独立模块目录，不把新 service 平铺回 `src/`。
+
+模块之间没有独立 RPC。路由直接调用模块 service，service 使用参数化 SQL；数据库实体没有 ORM model 层。修改一个行为时，优先沿入口函数追踪到对应模块的 SQL 和 observer，而不是增加无依据的抽象层。
 
 ### 2.3 启动顺序
 
@@ -135,7 +140,7 @@ Agent 快照保存 name、description、system_prompt、model_id，以及 Skill 
 
 ### 4.1 Skill 发布
 
-[src/skills.ts](./src/skills.ts) 的 `publishSkill(id)` 在事务中执行：
+[src/modules/skills/service.ts](./src/modules/skills/service.ts) 的 `publishSkill(id)` 在事务中执行：
 
 1. 用 `pg_advisory_xact_lock(hashtext('skill:' + id))` 串行化同一 Skill 的发布。
 2. `FOR UPDATE` 锁定草稿，检查存在且 enabled。
@@ -164,7 +169,7 @@ sequenceDiagram
   A-->>W: 201，版本 ID 和版本号
 ```
 
-[src/agents.ts](./src/agents.ts) 中的 `publishAgent()` 先刷新 Catalog，再开启发布事务。即使 Agent 没有绑定工具，当前实现也会请求 Web Catalog。投影刷新与 Agent 发布是两个事务，发布失败不会回滚之前的目录同步。
+[src/modules/agents/service.ts](./src/modules/agents/service.ts) 中的 `publishAgent()` 先刷新 Catalog，再开启发布事务。即使 Agent 没有绑定工具，当前实现也会请求 Web Catalog。投影刷新与 Agent 发布是两个事务，发布失败不会回滚之前的目录同步。
 
 发布事务使用 `agent:<id>` 的 advisory lock 和草稿行锁，检查 Agent enabled、模型在 allowlist、Skill 和 Tool 可用，并复制按 position 排序的绑定。
 
@@ -174,7 +179,7 @@ sequenceDiagram
 
 ### 4.3 Tool Catalog 投影
 
-[src/catalog.ts](./src/catalog.ts) 请求 Web 的 `/api/internal/tools/catalog`，请求超时为固定 10 秒。响应逐项通过 Zod 验证：key、displayName、description、inputSchema、64 位 schemaHash、enabled、catalogRevision。
+[src/modules/tools/catalog-service.ts](./src/modules/tools/catalog-service.ts) 请求 Web 的 `/api/internal/tools/catalog`，请求超时为固定 10 秒。响应逐项通过 Zod 验证：key、displayName、description、inputSchema、64 位 schemaHash、enabled、catalogRevision。
 
 成功后在事务中 upsert；本地存在但已不在远端列表的工具设为 disabled，不直接删除，以保留已有绑定关系。目录拉取失败转换为 `503 TOOL_CATALOG_UNAVAILABLE`；格式错误由 Zod 路径处理。当前没有后台定时同步或自动重试循环。
 
@@ -182,7 +187,7 @@ sequenceDiagram
 
 ### 5.1 执行前：确定配置与占用会话
 
-入口是 `POST /v1/threads/:id/runs` → [runThread()](./src/runs.ts)。
+入口是 `POST /v1/threads/:id/runs` → [runThread()](./src/modules/runs/service.ts)。
 
 1. 严格校验 `{ message, client_message_id }`；不接受用户、模型、Prompt 或工具覆盖值。
 2. `loadThreadForRun(userId, threadId)` 在用户 RLS 上下文中读取 Thread 和消息。
@@ -232,7 +237,7 @@ SSE 中 `toolCallId` 是平台审计 ID，不是 SDK callback ID，也不保证�
 
 ### 6.1 每个 Run 重新装配
 
-[src/agent-runner.ts](./src/agent-runner.ts) 的执行顺序：
+[src/modules/execution/deep-agent-runner.ts](./src/modules/execution/deep-agent-runner.ts) 的执行顺序：
 
 1. 创建本 Run 专用 `MultiServerMCPClient`，HTTP transport 指向 MCP_URL，禁用 automatic SSE fallback。
 2. 请求头携带 User ID、Run ID、AgentVersion ID 及快照中的工具 key/hash。
@@ -317,7 +322,7 @@ Web 登录会话
   → COMMIT / ROLLBACK，事务局部上下文结束
 ```
 
-[withUser()](./src/db.ts) 的 `set_config` 第三个参数为 true，作用域限定在当前事务，避免连接池复用时把身份带到下一个请求。回调必须使用传入的 client，不要在内部改用全局 `query()`，否则不能保证使用带上下文的连接。
+[withUser()](./src/database/index.ts) 的 `set_config` 第三个参数为 true，作用域限定在当前事务，避免连接池复用时把身份带到下一个请求。回调必须使用传入的 client，不要在内部改用全局 `query()`，否则不能保证使用带上下文的连接。
 
 四张用户数据表都启用并 FORCE RLS；普通路径比较 `user_id::text` 与 `app.user_id`。涉及用户内容的关系使用 `(user_id, id)` 组合外键，限制跨用户关联。它没有把所有“同 Run 必须同 Thread”的组合关系都编码为复合约束，具体关联一致性仍依赖调用路径正确构造。
 
@@ -407,7 +412,7 @@ data: {"type":"run.started","runId":"..."}
 
 ```
 
-每条事件由 `event:`、JSON `data:` 和空行组成。定义位于 [RunEvent](./src/runs.ts)，编码位于 [sendEvent](./src/app.ts)。
+每条事件由 `event:`、JSON `data:` 和空行组成。定义位于 [RunEvent](./src/modules/runs/service.ts)，编码位于 [sendEvent](./src/app.ts)。
 
 | type | 字段 | 意义 |
 | --- | --- | --- |
@@ -464,7 +469,7 @@ Agent 停用只在新 Run 启动前检查，不会主动中断已运行的模型
 
 ### 10.1 配置来源和作用
 
-[src/config.ts](./src/config.ts) 首次读取时解析 process.env 并缓存。服务入口和迁移/假模型联调相关脚本按各自代码加载配置；`server.ts`、migrate、smoke:mcp 使用 dotenv/config 读取工作目录的 `.env`，已有进程环境优先。修改配置后需重启服务。
+[src/config/index.ts](./src/config/index.ts) 首次读取时解析 process.env 并缓存。服务入口和迁移/假模型联调相关脚本按各自代码加载配置；`server.ts`、migrate、smoke:mcp 使用 dotenv/config 读取工作目录的 `.env`，已有进程环境优先。修改配置后需重启服务。
 
 | 变量 | 默认 / 要求 | 作用 |
 | --- | --- | --- |
@@ -577,8 +582,8 @@ Web 表单与 DTO
 
 | 文件 / 命令 | 验证内容 | 条件 |
 | --- | --- | --- |
-| [src/contracts.test.ts](./src/contracts.test.ts) | Run body、额外覆盖字段拒绝、消息长度 | 无数据库 |
-| [src/internal-network.test.ts](./src/internal-network.test.ts) | Tool scope 编码 | 无数据库；不是私网隔离验收 |
+| [src/shared/contracts.test.ts](./src/shared/contracts.test.ts) | Run body、额外覆盖字段拒绝、消息长度 | 无数据库 |
+| [src/http/internal-network.test.ts](./src/http/internal-network.test.ts) | Tool scope 编码 | 无数据库；不是私网隔离验收 |
 | [tests/rls.integration.test.ts](./tests/rls.integration.test.ts) | 用户隔离、越权写、版本不可变、Thread 不换绑、永久删除和旧回收站结构移除 | 明确设置测试 DB URL，完成所有迁移；会写入并清理测试记录 |
 | `corepack pnpm smoke:mcp` | Web Catalog/MCP 的 Host/Origin、scope、真实时间工具、Schema mismatch | Web 和其数据库已准备；不需模型或 Runtime HTTP 监听，但 config 必填项仍需存在 |
 | Web 的 `corepack pnpm smoke:platform` | 从登录到发布、对话、模型→MCP、隔离、取消、开关 | 两服务、数据库、假模型；会改测试环境数据 |
@@ -593,17 +598,17 @@ corepack pnpm test
 
 测试清理使用 maintenance，并非普通 API 的权限路径。不设置该变量时，6 项数据库测试会 skip，不能将 `pnpm test` 的退出码 0 当成数据库隔离已验证。
 
-**本次核验结果（2026-09-06）：** `corepack pnpm test` 的 2 个单元测试文件、9 项测试通过；6 项 PostgreSQL 集成测试因未设置测试库变量跳过。源码、迁移链、接口和 SDK 装配已静态核对；未执行数据库迁移、构建、跨服务 smoke、浏览器验收或真实模型调用。
+**本次核验结果（2026-09-07）：** `corepack pnpm typecheck`、`corepack pnpm lint`、`corepack pnpm build` 通过；`corepack pnpm test` 的 2 个单元测试文件、9 项测试通过，6 项 PostgreSQL 集成测试因未设置测试库变量跳过。模块路径、脚本引用和文档链接已静态核对；未执行数据库迁移、跨服务 smoke、浏览器验收或真实模型调用。
 
 ### 12.2 错误定位表
 
 | 错误或现象 | 首查位置 | 解释 |
 | --- | --- | --- |
-| `INTERNAL_NETWORK_DENIED` | internal-network.ts 与 Web 地址配置 | Web Origin 不匹配；这不证明部署网络已经隔离 |
+| `INTERNAL_NETWORK_DENIED` | `http/internal-network.ts` 与 Web 地址配置 | Web Origin 不匹配；这不证明部署网络已经隔离 |
 | `INVALID_INTERNAL_IDENTITY` | Web 身份头生成与 Runtime Zod schema | ID、角色、sessionVersion 格式问题 |
 | `ADMIN_REQUIRED` | adminOnly / Web 会话角色 | 登录不等于管理权限 |
-| `NOT_FOUND` | threads.ts / withUser | 不存在或当前用户不可见 |
-| `TOOL_CATALOG_UNAVAILABLE` | catalog.ts、Web Catalog | Web 不可达、目录失配或超时 |
+| `NOT_FOUND` | `modules/threads` / withUser | 不存在或当前用户不可见 |
+| `TOOL_CATALOG_UNAVAILABLE` | `modules/tools`、Web Catalog | Web 不可达、目录失配或超时 |
 | `TOOL_UNKNOWN_OR_DISABLED` | 发布查询与投影 | 草稿绑定工具不在可用目录 |
 | `TOOL_SCHEMA_MISMATCH` | Web MCP 实现与版本 hash | 冻结 Schema 与现部署不一致 |
 | `MCP_TOOL_SET_MISMATCH` | runner 的发现集合比较 | Tool 被停用、未登记或名称不一致 |

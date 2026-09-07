@@ -1,8 +1,8 @@
 import "dotenv/config";
 import { randomUUID } from "node:crypto";
 import { MultiServerMCPClient } from "@langchain/mcp-adapters";
-import { config } from "../src/config.js";
-import { internalMcpHeaders, internalRuntimeHeaders } from "../src/internal-network.js";
+import { config } from "../src/config/index.js";
+import { internalMcpHeaders, internalRuntimeHeaders } from "../src/http/internal-network.js";
 
 async function connect(headers: Record<string, string>) {
   return new MultiServerMCPClient({
