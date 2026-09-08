@@ -4,13 +4,13 @@ import { AppError, notFound } from "../../shared/errors.js";
 
 const createThreadSchema = z.object({ agentId: z.string().uuid() });
 
-// 创建新会话
+// 创建新会话时锁定可用 Agent，避免删除事务与版本绑定交错。
 export async function createThread(userId: string, raw: unknown) {
   const { agentId } = createThreadSchema.parse(raw);
   return withUser(userId, async (client) => {
     const agent = await client.query<{ agent_version_id: string }>(
       `SELECT latest_published_version_id AS agent_version_id
-         FROM agent_definitions WHERE id = $1 AND enabled AND latest_published_version_id IS NOT NULL`,
+         FROM agent_definitions WHERE id = $1 AND deleted_at IS NULL AND enabled AND latest_published_version_id IS NOT NULL FOR SHARE`,
       [agentId],
     );
     if (!agent.rowCount) throw new AppError(409, "AGENT_NOT_AVAILABLE");

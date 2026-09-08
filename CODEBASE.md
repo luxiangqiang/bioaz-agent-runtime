@@ -177,6 +177,10 @@ sequenceDiagram
 
 工具缺失或停用会因绑定数量不一致返回 `TOOL_UNKNOWN_OR_DISABLED`。Skill 停用会触发 `SKILL_NOT_PUBLISHED_OR_DISABLED`；当前 Skill 查询使用 LEFT JOIN，仅比较行数，**启用但从未发布的 Skill 可能进入后续非空约束错误，而非返回该业务错误码**。团队联调应先发布 Skill；本文记录现状，不把期望行为写成已实现保证。
 
+配置删除由 `deleteAgent()` / `deleteSkill()` 执行，写入定义表的 `deleted_at` 并设置 `enabled=false`。管理列表、编辑、发布及新会话入口过滤已删除定义；不存在、重复删除、已删除后的编辑/发布返回 404，DELETE 的 ID 使用 UUID 校验。数据库 CHECK 保证已删除定义不能启用。历史版本与会话不级联删除，`loadAgentVersion()` 仍可加载原配置；新 Run 的 `assertAgentRunnable()` 会拒绝已删除 Agent，已在执行的 Run 不自动取消。
+
+Agent 删除事务清除草稿的 Skill/Tool 绑定；Skill 删除先用 `FOR UPDATE` 锁定定义，发现草稿绑定就返回 `409 SKILL_IN_USE`，要求先解除绑定。`replaceBindings()` 对待绑定 Skill 按 ID 顺序加 `FOR SHARE` 锁并检查未删除，防止并发新增绑定绕过删除检查；绑定已删除 Skill 返回 `409 SKILL_NOT_AVAILABLE`。新会话读取 Agent 时同样持有共享行锁，串行化与删除之间的先后关系。旧 AgentVersion 的 Skill 内容副本不受删除影响。
+
 ### 4.3 Tool Catalog 投影
 
 [src/modules/tools/catalog-service.ts](./src/modules/tools/catalog-service.ts) 请求 Web 的 `/api/internal/tools/catalog`，请求超时为固定 10 秒。响应逐项通过 Zod 验证：key、displayName、description、inputSchema、64 位 schemaHash、enabled、catalogRevision。
@@ -295,7 +299,7 @@ erDiagram
 
 | 表或表组 | 关键内容 | 访问方式 |
 | --- | --- | --- |
-| `agent_definitions`, `skill_definitions` | 草稿、enabled、latest_published_version_id | 全局配置；写路由要求管理员 |
+| `agent_definitions`, `skill_definitions` | 草稿、enabled、deleted_at、latest_published_version_id | 全局配置；写路由要求管理员 |
 | `agent_draft_skills`, `agent_draft_tools` | 草稿绑定、position | Agent 编辑时整组替换 |
 | `skill_versions`, `agent_versions` | 版本号、发布快照、发布时间 | 普通应用路径不可更新/删除 |
 | `agent_version_skills` | SkillVersion ID 及内容副本 | 运行时使用此副本 |
@@ -344,7 +348,10 @@ Web 登录会话
 | [0002_immutable_published_versions.sql](./db/migrations/0002_immutable_published_versions.sql) | 发布版本 UPDATE/DELETE 保护 |
 | [0003_pin_thread_agent_version.sql](./db/migrations/0003_pin_thread_agent_version.sql) | Thread 的 Agent 与版本不能改绑 |
 | [0004_single_owner_connection.sql](./db/migrations/0004_single_owner_connection.sql) | 单 owner 连接，维护标志，撤销旧 app 角色权限 |
-| [0005_remove_thread_trash.sql](./db/migrations/0005_remove_thread_trash.sql) | 移除 deleted_at、purge_after 和清理函数 |
+| [0005_remove_thread_trash.sql](./db/migrations/0005_remove_thread_trash.sql) | 移除 Thread 的 deleted_at、purge_after 和清理函数 |
+| [0006_delete_admin_definitions.sql](./db/migrations/0006_delete_admin_definitions.sql) | Agent/Skill 定义增加删除标记及“已删除必须停用”约束，保留版本和会话关系 |
+
+部署配置删除接口前先执行标准 `db:migrate`，追加 0006，不修改已应用迁移。该标记仅用于 Agent/Skill 定义，不恢复 Thread 回收站。
 
 当前 `DELETE /v1/threads/:id` 是物理删除，由外键级联删除 Messages、Runs 和工具审计，没有回收站、恢复或定时清理功能。0005 在发现旧回收站中仍有数据时会主动失败，需要先确认并处理遗留数据，不能跳过账本或直接修改 checksum。
 
@@ -394,10 +401,10 @@ Runtime Origin 由 `http://${HOST}:${PORT}` 拼接。HOST=0.0.0.0 时生成的 O
 | 路径 | 方法 | body / 用途 |
 | --- | --- | --- |
 | `/v1/admin/agents` | GET / POST | 列表或创建草稿 |
-| `/v1/admin/agents/:id` | PUT | 完整更新 Agent 草稿与绑定 |
+| `/v1/admin/agents/:id` | PUT / DELETE | 完整更新草稿与绑定；或删除入口并停用，成功返回 `{ id }` |
 | `/v1/admin/agents/:id/publish` | POST | 201 `{ id, agentId, version, publishedAt }` |
 | `/v1/admin/skills` | GET / POST | 列表或创建文本 Skill 草稿 |
-| `/v1/admin/skills/:id` | PUT | 完整更新 Skill 草稿 |
+| `/v1/admin/skills/:id` | PUT / DELETE | 完整更新草稿；或删除无草稿绑定的 Skill，成功返回 `{ id }` |
 | `/v1/admin/skills/:id/publish` | POST | 创建 SkillVersion |
 | `/v1/admin/tool-catalog` | GET | 读取本地投影 |
 | `/v1/admin/tool-catalog/refresh` | POST | 刷新并返回目录数组 |
@@ -577,6 +584,11 @@ Web 表单与 DTO
 这是依据现有代码整理的协作检查点；当前没有自动共享合同包、OpenAPI 生成或仓库定义的分支/评审制度。
 
 ## 12. 验证与运行维护
+
+**配置删除验证（2026-09-08）：** 本机 `runtime_db` 已通过标准迁移器应用 0006；类型检查、Lint、TypeScript 构建和 16 项测试通过（含原有 6 项 RLS 集成测试、新增 1 项配置删除集成测试）。真实 Web→BFF→Runtime HTTP 检查验证了草稿绑定冲突 409、Agent/Skill 删除 200、重复删除 404。测试临时记录均已清理；未执行真实模型调用或生产环境验收。
+
+`tests/admin-deletion.integration.test.ts` 使用显式 `RUNTIME_DATABASE_TEST_URL` 验证已发布配置删除、Skill 引用拦截、旧会话和版本保留、新 Run/新会话/重新编辑发布拒绝、重复删除和已删除 Skill 绑定拒绝。数据库需先完成 0006；测试创建独立记录，并仅在收尾按记录 ID 使用 maintenance 清理。Catalog 同步在该测试中使用替身，不代表模型或 MCP 实际调用验收。
+
 
 ### 12.1 测试对应哪些保证
 

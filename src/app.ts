@@ -2,9 +2,9 @@ import express from "express";
 import helmet from "helmet";
 import { config } from "./config/index.js";
 import { adminOnly, internalIdentityMiddleware } from "./http/internal-network.js";
-import { createAgent, listAdminAgents, listPublishedAgents, publishAgent, updateAgent } from "./modules/agents/service.js";
+import { deleteAgent, createAgent, listAdminAgents, listPublishedAgents, publishAgent, updateAgent } from "./modules/agents/service.js";
 import { cancelRun, runThread, type RunEvent } from "./modules/runs/service.js";
-import { createSkill, listSkills, publishSkill, updateSkill } from "./modules/skills/service.js";
+import { deleteSkill, createSkill, listSkills, publishSkill, updateSkill } from "./modules/skills/service.js";
 import { createThread, deleteThread, getThread, listThreads } from "./modules/threads/service.js";
 import { listToolCatalog, refreshToolCatalog } from "./modules/tools/catalog-service.js";
 import { runRequestSchema } from "./shared/contracts.js";
@@ -110,6 +110,11 @@ export function createApp(): express.Express {
     try { res.json(await updateAgent(req.params.id, req.body)); } catch (error) { next(error); }
   });
 
+  // 删除 Agent 入口，保留历史版本与会话；权限由 adminOnly 统一检查。
+  app.delete("/v1/admin/agents/:id", async (req, res, next) => {
+    try { res.json(await deleteAgent(req.params.id)); } catch (error) { next(error); }
+  });
+
   // 将 Agent 当前草稿及其已发布 Skill、可用 Tool 快照成新的不可变版本。
   app.post("/v1/admin/agents/:id/publish", async (req, res, next) => {
     try { res.status(201).json(await publishAgent(req.params.id)); } catch (error) { next(error); }
@@ -128,6 +133,11 @@ export function createApp(): express.Express {
   // 完整更新 Skill 草稿，不修改已经发布的历史版本。
   app.put("/v1/admin/skills/:id", async (req, res, next) => {
     try { res.json(await updateSkill(req.params.id, req.body)); } catch (error) { next(error); }
+  });
+
+  // 删除未被草稿绑定的 Skill；被引用时返回 409，提醒管理员先解除绑定。
+  app.delete("/v1/admin/skills/:id", async (req, res, next) => {
+    try { res.json(await deleteSkill(req.params.id)); } catch (error) { next(error); }
   });
 
   // 将 Skill 当前草稿发布成新的不可变 SkillVersion，供 Agent 发布时引用。

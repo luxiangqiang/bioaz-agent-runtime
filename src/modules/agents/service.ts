@@ -40,8 +40,9 @@ function mapAgent(row: AgentRow) {
   return { ...row, skillIds: row.skillIds ?? [], toolKeys: row.toolKeys ?? [] };
 }
 
+/** 后台仅列出未删除定义，历史版本仍保留在独立版本表。 */
 export async function listAdminAgents() {
-  const result = await query<AgentRow>(`${listAdminSql} ORDER BY a.name`);
+  const result = await query<AgentRow>(`${listAdminSql} WHERE a.deleted_at IS NULL ORDER BY a.name`);
   return result.rows.map(mapAgent);
 }
 
@@ -69,7 +70,7 @@ export async function updateAgent(id: string, raw: unknown) {
     const updated = await client.query(
       `UPDATE agent_definitions SET name = $2, description = $3, draft_system_prompt = $4,
               draft_model_id = $5, enabled = $6, updated_at = now()
-        WHERE id = $1 RETURNING id`,
+        WHERE id = $1 AND deleted_at IS NULL RETURNING id`,
       [id, input.name, input.description, input.systemPrompt, input.modelId, input.enabled],
     );
     if (!updated.rowCount) notFound();
@@ -81,6 +82,14 @@ export async function updateAgent(id: string, raw: unknown) {
 
 // 替换 Agent 的绑定
 async function replaceBindings(client: import("pg").PoolClient, agentId: string, skillIds: string[], toolKeys: string[]) {
+  // 与 Skill 删除共用行锁；先校验再替换，避免绑定已删除项或并发留下悬空绑定。
+  if (skillIds.length) {
+    const skills = await client.query(
+      "SELECT id FROM skill_definitions WHERE id = ANY($1::uuid[]) AND deleted_at IS NULL ORDER BY id FOR SHARE",
+      [skillIds],
+    );
+    if (skills.rowCount !== new Set(skillIds).size) throw new AppError(409, "SKILL_NOT_AVAILABLE");
+  }
   await client.query("DELETE FROM agent_draft_skills WHERE agent_id = $1", [agentId]);
   await client.query("DELETE FROM agent_draft_tools WHERE agent_id = $1", [agentId]);
   for (const [position, skillId] of skillIds.entries()) {
@@ -105,7 +114,7 @@ export async function publishAgent(id: string) {
     }>(
       `SELECT id, name, description, draft_system_prompt AS system_prompt,
               draft_model_id AS model_id, enabled
-         FROM agent_definitions WHERE id = $1 FOR UPDATE`,
+         FROM agent_definitions WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
       [id],
     );
     const agent = agentResult.rows[0];
@@ -179,7 +188,7 @@ export async function listPublishedAgents() {
     `SELECT a.id, v.id AS "versionId", v.version, v.name, v.description, v.model_id AS "modelId"
        FROM agent_definitions a
        JOIN agent_versions v ON v.id = a.latest_published_version_id
-      WHERE a.enabled
+      WHERE a.enabled AND a.deleted_at IS NULL
       ORDER BY v.name`,
   );
   return result.rows;
@@ -229,11 +238,27 @@ export async function loadAgentVersion(agentVersionId: string): Promise<AgentRun
   return assembled;
 }
 
+/** 每次新运行都复查定义状态，避免版本缓存绕过停用或删除。 */
 export async function assertAgentRunnable(agentId: string, agentVersionId: string) {
   const result = await query<{ enabled: boolean }>(
-    `SELECT enabled FROM agent_definitions WHERE id = $1
+    `SELECT enabled FROM agent_definitions WHERE id = $1 AND deleted_at IS NULL
        AND EXISTS (SELECT 1 FROM agent_versions WHERE id = $2 AND agent_id = $1)`,
     [agentId, agentVersionId],
   );
   if (!result.rows[0]?.enabled) throw new AppError(409, "AGENT_DISABLED");
+}
+
+/** 删除配置入口并停用后续运行；历史版本、会话与正在执行的 Run 保留。 */
+export async function deleteAgent(id: string) {
+  z.string().uuid().parse(id);
+  return transaction(async (client) => {
+    const result = await client.query<{ id: string }>(
+      `UPDATE agent_definitions SET deleted_at = now(), enabled = false, updated_at = now()
+       WHERE id = $1 AND deleted_at IS NULL RETURNING id`, [id],
+    );
+    if (!result.rowCount) notFound();
+    await client.query("DELETE FROM agent_draft_skills WHERE agent_id = $1", [id]);
+    await client.query("DELETE FROM agent_draft_tools WHERE agent_id = $1", [id]);
+    return result.rows[0];
+  });
 }
