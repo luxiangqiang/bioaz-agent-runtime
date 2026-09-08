@@ -56,6 +56,7 @@ export function internalMcpHeaders(input: {
   };
 }
 
+// 中间件：验证请求来源 + 解析请求身份 
 export function internalIdentityMiddleware(req: Request, res: Response, next: NextFunction) {
   if (req.header("origin") !== new URL(config().WEB_BASE_URL).origin) {
     return res.status(403).json({ error: "INTERNAL_NETWORK_DENIED" });
@@ -70,6 +71,7 @@ export function internalIdentityMiddleware(req: Request, res: Response, next: Ne
   next();
 }
 
+// 查询角色
 export function adminOnly(req: Request, res: Response, next: NextFunction) {
   if (req.identity?.role !== "admin") return res.status(403).json({ error: "ADMIN_REQUIRED" });
   next();

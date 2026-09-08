@@ -377,7 +377,7 @@ Web 登录会话
 
 Runtime Origin 由 `http://${HOST}:${PORT}` 拼接。HOST=0.0.0.0 时生成的 Origin 也会是该形式，不自动变成外部域名；部署时必须使 Web 的 ALLOWED_MCP_ORIGINS 与实际发出的头匹配。
 
-这些头的信任依赖私网隔离，Origin 不是来源身份认证。当前有效决策是 [Web ADR 0005](../bioaz-agent-web/docs/adr/0005-private-network-service-trust.md)，不是已废弃的 Ed25519 方案。
+这些头的信任依赖私网隔离，Origin 不是来源身份认证。当前决策见 [Web ADR 0005](../bioaz-agent-web/docs/adr/0005-private-network-service-trust.md)。
 
 ### 8.2 用户和健康接口
 
