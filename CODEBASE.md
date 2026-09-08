@@ -475,8 +475,8 @@ Agent 停用只在新 Run 启动前检查，不会主动中断已运行的模型
 | --- | --- | --- |
 | `HOST`, `PORT` | 127.0.0.1 / 4000 | HTTP 监听，也参与发给 Web 的 Origin |
 | `DATABASE_URL` | 必填 | runtime_db 的 owner 连接 |
-| `WEB_BASE_URL` | http://127.0.0.1:3000 | Catalog 地址和可信 Web Origin |
-| `MCP_URL` | http://127.0.0.1:3000/api/mcp | 单一 Web MCP 服务地址 |
+| `WEB_BASE_URL` | http://127.0.0.1:3001 | Catalog 地址和可信 Web Origin |
+| `MCP_URL` | http://127.0.0.1:3001/api/mcp | 单一 Web MCP 服务地址 |
 | `OPENAI_BASE_URL` | 必填 URL | OpenAI 兼容模型端点 |
 | `OPENAI_API_KEY` | 必填非空 | 模型凭证，只在 Runtime 服务端使用 |
 | `ALLOWED_MODELS` | 必填，逗号分隔 | 管理表单可选及发布允许的精确 model ID |

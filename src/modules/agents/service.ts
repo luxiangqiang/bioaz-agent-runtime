@@ -45,6 +45,7 @@ export async function listAdminAgents() {
   return result.rows.map(mapAgent);
 }
 
+// 创建一个 Agent
 export async function createAgent(raw: unknown) {
   const input = agentInputSchema.parse(raw);
   ensureModelAllowed(input.modelId);
@@ -60,6 +61,7 @@ export async function createAgent(raw: unknown) {
   });
 }
 
+// 更新 Agent 的草稿信息
 export async function updateAgent(id: string, raw: unknown) {
   const input = agentInputSchema.parse(raw);
   ensureModelAllowed(input.modelId);
@@ -77,6 +79,7 @@ export async function updateAgent(id: string, raw: unknown) {
   });
 }
 
+// 替换 Agent 的绑定
 async function replaceBindings(client: import("pg").PoolClient, agentId: string, skillIds: string[], toolKeys: string[]) {
   await client.query("DELETE FROM agent_draft_skills WHERE agent_id = $1", [agentId]);
   await client.query("DELETE FROM agent_draft_tools WHERE agent_id = $1", [agentId]);
@@ -92,6 +95,7 @@ function ensureModelAllowed(modelId: string) {
   if (!config().allowedModels.includes(modelId)) throw new AppError(400, "MODEL_NOT_ALLOWED");
 }
 
+// 发布 Agent
 export async function publishAgent(id: string) {
   await refreshToolCatalog();
   return transaction(async (client) => {
@@ -169,6 +173,7 @@ export async function publishAgent(id: string) {
   });
 }
 
+// 查询已经发布的 Agent
 export async function listPublishedAgents() {
   const result = await query(
     `SELECT a.id, v.id AS "versionId", v.version, v.name, v.description, v.model_id AS "modelId"

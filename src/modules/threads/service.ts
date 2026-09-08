@@ -4,6 +4,7 @@ import { AppError, notFound } from "../../shared/errors.js";
 
 const createThreadSchema = z.object({ agentId: z.string().uuid() });
 
+// 创建新会话
 export async function createThread(userId: string, raw: unknown) {
   const { agentId } = createThreadSchema.parse(raw);
   return withUser(userId, async (client) => {
@@ -24,6 +25,7 @@ export async function createThread(userId: string, raw: unknown) {
   });
 }
 
+// 会话列表
 export async function listThreads(userId: string) {
   return withUser(userId, async (client) => {
     const result = await client.query(
@@ -37,6 +39,7 @@ export async function listThreads(userId: string) {
   });
 }
 
+// 获取当前会话详细内容
 export async function getThread(userId: string, threadId: string) {
   return withUser(userId, async (client) => {
     const threadResult = await client.query(
@@ -57,6 +60,7 @@ export async function getThread(userId: string, threadId: string) {
   });
 }
 
+// 删除当前会话
 export async function deleteThread(userId: string, threadId: string) {
   return withUser(userId, async (client) => {
     const result = await client.query("DELETE FROM threads WHERE id = $1 RETURNING id", [threadId]);

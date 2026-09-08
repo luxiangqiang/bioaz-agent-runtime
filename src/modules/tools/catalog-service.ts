@@ -17,6 +17,7 @@ export const catalogItemSchema = z.object({
 const catalogSchema = z.object({ tools: z.array(catalogItemSchema) });
 export type CatalogItem = z.infer<typeof catalogItemSchema>;
 
+// 同步 web agent tools 工具有哪些(同步到表 tool_catalog_projection)
 export async function refreshToolCatalog(): Promise<CatalogItem[]> {
   let response: globalThis.Response;
   try {

@@ -26,6 +26,14 @@ function jsonValue(value: unknown): unknown {
   }
 }
 
+/**
+ * 运行一次 run 任务方法
+ * @param userId  用户ID
+ * @param threadId  线程ID
+ * @param raw  原始请求数据
+ * @param emit  事件发射器
+ * @param connectionSignal  连接信号
+ */
 export async function runThread(
   userId: string,
   threadId: string,
@@ -147,6 +155,7 @@ export async function runThread(
   }
 }
 
+// 取消当前正在运行的 Agent
 export async function cancelRun(userId: string, runId: string) {
   const active = activeRuns.get(runId);
   if (active?.userId === userId) {

@@ -6,6 +6,7 @@ import { refreshToolCatalog } from "./modules/tools/catalog-service.js";
 
 const settings = config();
 const app = createApp();
+// 服务启动入口
 const server = app.listen(settings.PORT, settings.HOST, () => {
   console.log(`Runtime listening on http://${settings.HOST}:${settings.PORT}`);
 });

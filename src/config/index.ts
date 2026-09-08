@@ -2,10 +2,10 @@ import { z } from "zod";
 
 const schema = z.object({
   PORT: z.coerce.number().int().positive().default(4000),
-  HOST: z.string().default("127.0.0.1"),
+  HOST: z.string().default("http://localhost"),
   DATABASE_URL: z.string().url(),
-  WEB_BASE_URL: z.string().url().default("http://127.0.0.1:3000"),
-  MCP_URL: z.string().url().default("http://127.0.0.1:3000/api/mcp"),
+  WEB_BASE_URL: z.string().url().default("http://localhost:3001"),
+  MCP_URL: z.string().url().default("http://localhost:3001/api/mcp"),
   OPENAI_BASE_URL: z.string().url(),
   OPENAI_API_KEY: z.string().min(1),
   ALLOWED_MODELS: z.string().min(1),
