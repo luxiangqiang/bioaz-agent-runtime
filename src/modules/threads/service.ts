@@ -39,7 +39,7 @@ export async function listThreads(userId: string) {
   });
 }
 
-// 获取当前会话详细内容
+// 获取当前会话详细内容，并把同一 Run 的工具审计嵌入对应助手回复。
 export async function getThread(userId: string, threadId: string) {
   return withUser(userId, async (client) => {
     const threadResult = await client.query(
@@ -52,8 +52,35 @@ export async function getThread(userId: string, threadId: string) {
     );
     if (!threadResult.rowCount) notFound();
     const messages = await client.query(
-      `SELECT id, run_id AS "runId", role, content, created_at AS "createdAt"
-         FROM messages WHERE thread_id = $1 ORDER BY created_at, id`,
+      `SELECT m.id, m.run_id AS "runId", m.role, m.content,
+              m.created_at AS "createdAt",
+              CASE
+                WHEN m.role = 'assistant' AND m.run_id IS NOT NULL THEN
+                  COALESCE(
+                    (
+                      SELECT jsonb_agg(
+                               jsonb_build_object(
+                                 'id', audit.id,
+                                 'name', audit.tool_key,
+                                 'status', CASE
+                                   WHEN audit.status = 'running' THEN 'interrupted'
+                                   ELSE audit.status
+                                 END
+                               )
+                               ORDER BY audit.started_at, audit.id
+                             )
+                        FROM tool_call_audits audit
+                       WHERE audit.user_id = m.user_id
+                         AND audit.thread_id = m.thread_id
+                         AND audit.run_id = m.run_id
+                    ),
+                    '[]'::jsonb
+                  )
+                ELSE '[]'::jsonb
+              END AS "toolCalls"
+         FROM messages m
+        WHERE m.thread_id = $1
+        ORDER BY m.created_at, m.id`,
       [threadId],
     );
     return { ...threadResult.rows[0], messages: messages.rows };

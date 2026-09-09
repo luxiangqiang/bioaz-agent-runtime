@@ -151,11 +151,11 @@ SQL 中有两层唯一性：
 - `onToolError`：保存 failed 和 error_code，再发送 `tool.failed`；事件仅包含调用 ID 和工具名，不暴露内部错误。普通业务工具错误允许 Agent 恢复；绑定失效会终止 Run。
 - 文本 callback：立即发送 `message.delta`，不会每个 token 写数据库。
 
-SSE 中 `toolCallId` 是平台审计 ID，不是 SDK callback ID，也不保证等于模型提供的 tool call ID。排查时应沿 `tool_call_audits.run_id` 关联 Run。
+SSE 中 `toolCallId` 是平台审计 ID，不是 SDK callback ID，也不保证等于模型提供的 tool call ID。排查时应沿 `tool_call_audits.run_id` 关联 Run。会话详情也使用这个稳定关系，把审计的安全展示字段归入同一 `run_id` 的 assistant Message，不在 Message JSON 中复制一份审计数据。
 
 ### 5.4 收尾：数据库先完成，再通知前端
 
-执行成功后，在同一用户事务内插入最终 assistant Message、将 Run 改为 completed、更新 Thread 时间，然后发出 `run.completed`。
+执行成功后，在同一用户事务内插入最终 assistant Message、将 Run 改为 completed、更新 Thread 时间，然后发出 `run.completed`。后续 `getThread()` 读取完整历史时，会按 Message 与 Tool Audit 共同的 `run_id` 返回 `toolCalls: [{ id, name, status }]`；历史 running 审计映射为 interrupted，表示进程中断后终态未知。
 
 失败或被中止时，更新 Run 的终态和错误码；仍处于 running 的工具审计改为 cancelled。用户已提交的 Message 保留，部分 assistant token 不持久化。随后发出 `run.failed` 或 `run.cancelled`，finally 清理定时器、断线监听和 activeRuns。
 
@@ -209,12 +209,13 @@ erDiagram
   agent_definitions ||--o{ threads : fixed_identity
   threads ||--o{ runs : contains
   threads ||--o{ messages : contains
+  runs ||--o{ messages : groups
   runs ||--o{ tool_call_audits : records
 ```
 
 `agent_definitions` 保存 system_prompt、model_id、enabled、deleted_at；`skill_definitions` 保存 content、enabled、deleted_at。关系表保留 position；agent_skills 对本地 Skill 有外键，agent_tools.tool_key 没有跨库外键。
 
-Thread 保留 user_id、agent_id、title；Run 保留 thread_id、client_message_id、status、时间与 error_code。Message、Tool Audit 与用户 RLS 结构继续保留。没有版本表或 Tool 投影。Web 的 users 与 tool_definitions 不在 Runtime 数据库中。
+Thread 保留 user_id、agent_id、title；Run 保留 thread_id、client_message_id、status、时间与 error_code。Message 和 Tool Audit 都通过 run_id 归属一次运行，Tool Audit 保存 arguments、result、error_code、status 和起止时间；会话接口只投影可展示的调用 ID、工具名和状态。两者与用户 RLS 结构继续保留。没有版本表或 Tool 投影。Web 的 users 与 tool_definitions 不在 Runtime 数据库中。
 
 `schema_migrations` 继续记录迁移文件、checksum 和执行时间。
 
@@ -284,7 +285,7 @@ Runtime Origin 由 `http://${HOST}:${PORT}` 拼接。HOST=0.0.0.0 时生成的 O
 | `GET /v1/agents`              | `{ items: [...] }`         | 全局启用且未删除 Agent           |
 | `POST /v1/threads`            | `{ agentId }` → 201 Thread | 固定 Agent 身份             |
 | `GET /v1/threads`             | `{ items: [...] }`         | 当前用户会话，按 updated_at 倒序 |
-| `GET /v1/threads/:id`         | Thread + messages          | 当前用户完整持久化消息           |
+| `GET /v1/threads/:id`         | Thread + messages          | 完整消息；助手消息含历史 toolCalls |
 | `DELETE /v1/threads/:id`      | `{ id }`                   | 当前用户永久删除                 |
 | `POST /v1/threads/:id/runs`   | 严格 Run body → SSE        | 处理一次输入                     |
 | `POST /v1/runs/:id/cancel`    | `{ id, status }`           | 发取消信号或返回已有终态         |
@@ -326,9 +327,9 @@ data: {"type":"run.started","runId":"..."}
 
 body 校验发生在开启 SSE 之前，失败可得到 HTTP 400 JSON；后续执行检查在 `flushHeaders()` 后，错误通过 HTTP 200 中的 run.failed 表达。JSON 错误中间件将 AppError 映射到指定状态、ZodError 映射 400、唯一冲突映射 409，其余异常记录日志后返回 500。
 
-Web 按 `toolCallId` 将工具状态显示在对应助手消息里，同名并发调用分别更新。Run 取消或失败会将页面仍在运行的调用标为已取消；断线或缺失工具结束事件时显示状态未知。已收到的完成和失败状态不会被 Run 终态覆盖。
+Web 按 `toolCallId` 将实时工具状态显示在对应助手消息里，同名并发调用分别更新。Run 取消或失败会将页面仍在运行的调用标为已取消；断线或缺失工具结束事件时显示状态未知。已收到的完成和失败状态不会被 Run 终态覆盖。刷新或切换会话后，`GET /v1/threads/:id` 按共同 `run_id` 返回历史 `toolCalls`；只包含 id、name、status，不暴露 arguments、result 或 error_code。
 
-没有事件序号、Last-Event-ID、重放日志或 SSE heartbeat；浏览器和代理不能把这个协议当作支持自动续传的事件订阅服务。工具展示仅使用当前页面收到的事件，`GET /v1/threads/:id` 仍只返回 Thread 和持久化消息，不恢复审计记录。
+没有事件序号、Last-Event-ID、重放日志或 SSE heartbeat；浏览器和代理不能把这个协议当作支持自动续传的事件订阅服务。实时工具状态仍不支持 SSE 续传，但连接结束后可重新读取 Thread，用已经持久化的最终消息和工具审计恢复历史展示。
 
 ## 9. 失败、取消与恢复边界
 
@@ -468,4 +469,4 @@ corepack pnpm start
 
 常见错误：AGENT_DISABLED 检查当前定义状态；AGENT_SKILL_BINDING_INVALID 检查本地 Skill 绑定；AGENT_TOOL_BINDING_INVALID 检查 Web 登记与 Registry；MODEL_NOT_ALLOWED 检查当前模型白名单；RUN_ALREADY_EXISTS 检查幂等键和活动 Run；Migration drift 检查已执行迁移是否被修改。
 
-当前没有队列、多实例取消协调、进程崩溃自动收尾、Run/审计查询 API、SSE 重放或完整历史配置还原。readyz 只检查数据库连接，不能替代平台 smoke。
+当前没有队列、多实例取消协调、进程崩溃自动收尾、独立的 Run/审计查询 API、SSE 重放或完整历史配置还原。会话详情只提供工具审计的安全展示子集，不是审计管理接口。readyz 只检查数据库连接，不能替代平台 smoke。

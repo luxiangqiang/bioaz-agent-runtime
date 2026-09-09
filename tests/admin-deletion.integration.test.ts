@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import type { AgentRuntimeConfig } from "../src/modules/agents/service.js";
+import type { RunObserver } from "../src/modules/execution/deep-agent-runner.js";
 
 const mocks = vi.hoisted(() => ({ execute: vi.fn() }));
 vi.mock("../src/config/index.js", () => ({ config: () => ({
@@ -62,6 +63,47 @@ suite("实时配置与删除的真实数据库边界", () => {
     await updateAgent(agent.id, { ...agent, skillIds: [], toolKeys: [] });
     await run(thread.id);
     expect(seen[2]).toMatchObject({ skills: [], toolKeys: [] });
+  });
+
+  it("工具过程写入审计表，并通过 Run 归入最终助手回复", async () => {
+    const { thread } = await fixture();
+    mocks.execute.mockImplementation(async ({ observer }: { observer: RunObserver }) => {
+      await observer.onToolStart("sdk-call", "get_current_time", { timezone: "Asia/Shanghai" });
+      await observer.onToolEnd("sdk-call", { text: "2026-09-09 12:00" });
+      return "现在是 12 点";
+    });
+
+    await run(thread.id);
+
+    const history = await getThread(userId, thread.id);
+    const assistant = history.messages.find(
+      (message: { role: string }) => message.role === "assistant",
+    );
+    if (!assistant) throw new Error("测试 Run 未生成助手消息");
+    expect(assistant).toMatchObject({
+      content: { text: "现在是 12 点" },
+      toolCalls: [
+        expect.objectContaining({
+          name: "get_current_time",
+          status: "completed",
+        }),
+      ],
+    });
+    const audits = await withUser(userId, (client) =>
+      client.query(
+        `SELECT status, arguments, result
+           FROM tool_call_audits
+          WHERE run_id = $1`,
+        [assistant.runId],
+      ),
+    );
+    expect(audits.rows).toEqual([
+      {
+        status: "completed",
+        arguments: { timezone: "Asia/Shanghai" },
+        result: { text: "2026-09-09 12:00" },
+      },
+    ]);
   });
 
   it.each(["disable", "delete"])("Skill %s 后保留关系，下一次 Run 持久化失败并允许管理员继续保存绑定", async (action) => {
