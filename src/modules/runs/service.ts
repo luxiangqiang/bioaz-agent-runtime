@@ -3,7 +3,7 @@ import { config } from "../../config/index.js";
 import { withUser } from "../../database/index.js";
 import { runRequestSchema } from "../../shared/contracts.js";
 import { AppError, notFound } from "../../shared/errors.js";
-import { assertAgentRunnable, loadAgentVersion } from "../agents/service.js";
+import { loadAgentConfiguration, type AgentRuntimeConfig } from "../agents/service.js";
 import { executeDeepAgent } from "../execution/deep-agent-runner.js";
 import { loadThreadForRun } from "../threads/service.js";
 
@@ -47,23 +47,29 @@ export async function runThread(
 ) {
   const parsed = runRequestSchema.parse(raw);
   const thread = await loadThreadForRun(userId, threadId);
-  await assertAgentRunnable(thread.agent_id, thread.agent_version_id);
-  const agent = await loadAgentVersion(thread.agent_version_id);
   const runId = randomUUID();
+  let agent: AgentRuntimeConfig | undefined;
+  let configurationError: AppError | undefined;
 
   try {
     await withUser(userId, async (client) => {
       await client.query(
-        `INSERT INTO runs(id, user_id, thread_id, agent_version_id, client_message_id, status, started_at)
-         VALUES ($1, $2, $3, $4, $5, 'running', now())`,
+        `INSERT INTO runs(id, user_id, thread_id, client_message_id, status, started_at)
+         VALUES ($1, $2, $3, $4, 'running', now())`,
         [
           runId,
           userId,
           threadId,
-          thread.agent_version_id,
           parsed.client_message_id,
         ],
       );
+      // 占用会话后，在一次查询快照内解析配置。业务失败仍提交 Run 和用户消息，统一收尾。
+      try {
+        agent = await loadAgentConfiguration(thread.agent_id, client);
+      } catch (error) {
+        if (!(error instanceof AppError)) throw error;
+        configurationError = error;
+      }
       await client.query(
         `INSERT INTO messages(user_id, thread_id, run_id, role, content)
          VALUES ($1, $2, $3, 'user', jsonb_build_object('text', $4::text))`,
@@ -92,14 +98,17 @@ export async function runThread(
   activeRuns.set(runId, { userId, controller });
   const onDisconnect = () => controller.abort(new Error("CLIENT_DISCONNECTED"));
   connectionSignal?.addEventListener("abort", onDisconnect, { once: true });
+  if (connectionSignal?.aborted) onDisconnect();
   const timeout = setTimeout(
     () => controller.abort(new Error("RUN_TIMEOUT")),
     config().RUN_TIMEOUT_MS,
   );
 
-  await emit({ type: "run.started", runId });
   const toolAudits = new Map<string, { auditId: string; tool: string }>();
   try {
+    await emit({ type: "run.started", runId });
+    if (configurationError) throw configurationError;
+    if (!agent) throw new Error("AGENT_CONFIGURATION_UNAVAILABLE");
     const history = await loadThreadForRun(userId, threadId);
     const answer = await executeDeepAgent({
       agent,

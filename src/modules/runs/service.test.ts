@@ -2,17 +2,17 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { RunObserver } from "../execution/deep-agent-runner.js";
 import { runThread, type RunEvent } from "./service.js";
 
-const mocks = vi.hoisted(() => ({ query: vi.fn(), execute: vi.fn() }));
+const mocks = vi.hoisted(() => ({ query: vi.fn(), execute: vi.fn(), configuration: vi.fn() }));
 vi.mock("../../config/index.js", () => ({ config: () => ({ RUN_TIMEOUT_MS: 10_000 }) }));
 vi.mock("../../database/index.js", () => ({
   withUser: async (_id: string, operation: (client: { query: typeof mocks.query }) => unknown) => operation({ query: mocks.query }),
 }));
-vi.mock("../agents/service.js", () => ({ assertAgentRunnable: vi.fn(), loadAgentVersion: vi.fn().mockResolvedValue({}) }));
-vi.mock("../threads/service.js", () => ({ loadThreadForRun: vi.fn().mockResolvedValue({ agent_id: "agent", agent_version_id: "version", messages: [] }) }));
+vi.mock("../agents/service.js", () => ({ loadAgentConfiguration: mocks.configuration }));
+vi.mock("../threads/service.js", () => ({ loadThreadForRun: vi.fn().mockResolvedValue({ agent_id: "agent", messages: [] }) }));
 vi.mock("../execution/deep-agent-runner.js", () => ({ executeDeepAgent: mocks.execute }));
 
 describe("工具 SSE 生命周期", () => {
-  beforeEach(() => { vi.clearAllMocks(); mocks.query.mockResolvedValue({ rows: [] }); });
+  beforeEach(() => { vi.clearAllMocks(); mocks.query.mockResolvedValue({ rows: [] }); mocks.configuration.mockResolvedValue({}); });
 
   it("工具失败后立即发送独立事件，即使 Agent 恢复并成功回复", async () => {
     const events: RunEvent[] = [];

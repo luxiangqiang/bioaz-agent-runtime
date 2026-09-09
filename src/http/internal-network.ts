@@ -7,7 +7,7 @@ export const internalHeader = {
   role: "x-bioaz-role",
   sessionVersion: "x-bioaz-session-version",
   runId: "x-bioaz-run-id",
-  agentVersionId: "x-bioaz-agent-version-id",
+  agentId: "x-bioaz-agent-id",
   toolScope: "x-bioaz-tool-scope",
 } as const;
 
@@ -18,7 +18,7 @@ const identitySchema = z.object({
 });
 
 export type Identity = z.infer<typeof identitySchema>;
-export type ToolScope = { key: string; schemaHash: string };
+
 
 declare global {
   // Express exposes Request through this global namespace for application augmentation.
@@ -37,22 +37,24 @@ export function internalRuntimeHeaders(): Record<string, string> {
   return { origin: runtimeOrigin() };
 }
 
-export function encodeToolScope(tools: ToolScope[]): string {
-  return Buffer.from(JSON.stringify(tools), "utf8").toString("base64url");
+/** 编码本次 Run 固定的工具 key；不携带版本或 Schema Hash。 */
+export function encodeToolScope(toolKeys: string[]): string {
+  return Buffer.from(JSON.stringify(toolKeys), "utf8").toString("base64url");
 }
 
+/** 重建可信 Run 上下文，工具授权范围只来自 Runtime 已读取的 Agent 关系。 */
 export function internalMcpHeaders(input: {
   userId: string;
   runId: string;
-  agentVersionId: string;
-  tools: ToolScope[];
+  agentId: string;
+  toolKeys: string[];
 }): Record<string, string> {
   return {
     ...internalRuntimeHeaders(),
     [internalHeader.userId]: input.userId,
     [internalHeader.runId]: input.runId,
-    [internalHeader.agentVersionId]: input.agentVersionId,
-    [internalHeader.toolScope]: encodeToolScope(input.tools),
+    [internalHeader.agentId]: input.agentId,
+    [internalHeader.toolScope]: encodeToolScope(input.toolKeys),
   };
 }
 

@@ -2,7 +2,17 @@ import http from "node:http";
 
 const port = Number(process.env.FAKE_OPENAI_PORT ?? 4010);
 
-function completion(body: { stream?: boolean; messages?: Array<{ role?: string }> }) {
+type FakeRequest = { stream?: boolean; messages?: Array<{ role?: string; content?: unknown }>; tools?: Array<{ function?: { name?: string } }> };
+
+/** 本地验收模型可回显本次配置，验证旧会话的新 Run 确实重建 Prompt 和工具范围。 */
+function completion(body: FakeRequest) {
+  const lastUser = body.messages?.filter((message) => message.role === "user").at(-1);
+  if (lastUser?.content === "LIVE_CONFIG_PROBE") {
+    const prompt = body.messages?.filter((message) => message.role === "system" || message.role === "developer").map((message) => typeof message.content === "string" ? message.content : JSON.stringify(message.content)).join("\n");
+    const names = body.tools?.map((tool) => tool.function?.name).filter((name) => name?.startsWith("get_current_time")) ?? [];
+    const content = `${prompt}\nPLATFORM_TOOLS=${names.join(",") || "none"}`;
+    return { finish: "stop", message: { role: "assistant", content }, delta: { role: "assistant", content } };
+  }
   const afterTool = body.messages?.some((message) => message.role === "tool");
   if (afterTool) return {
     finish: "stop",
@@ -33,7 +43,7 @@ const server = http.createServer((request, response) => {
   request.setEncoding("utf8");
   request.on("data", (chunk) => { raw += chunk; });
   request.on("end", () => {
-    const body = JSON.parse(raw) as { stream?: boolean; messages?: Array<{ role?: string }> };
+    const body = JSON.parse(raw) as FakeRequest;
     console.log(`Fake model request stream=${String(body.stream)} roles=${body.messages?.map((message) => message.role).join(",") ?? "none"}`);
     const respond = () => {
       if (response.destroyed) return;

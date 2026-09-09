@@ -1,6 +1,6 @@
 # BioAZ Agent Runtime 技术架构与协作开发指南
 
-> 面向 Runtime、工具集成和平台联调开发者。依据 2026-09-07 当前工作区源码、SQL 迁移、已安装 SDK 和测试编写；不是线上部署验收报告。
+> 面向 Runtime、工具集成和平台联调开发者。依据 2026-09-09 当前工作区源码、SQL 迁移、已安装 SDK 和测试编写；不是线上部署验收报告。
 > 本文中的代码路径均相对本仓库根目录。配套阅读：[Web 技术架构](../bioaz-agent-web/CODEBASE.md)、[统一术语](../bioaz-agent-web/CONTEXT.md)。
 
 维护约定见 [AGENTS.md](./AGENTS.md)：每次功能开发、修复或重构都检查本文；影响跨服务行为时同时检查两份架构文档，在同一任务中完成必要更新，并报告验证情况。
@@ -9,8 +9,8 @@
 
 - [1. Runtime 负责什么](#1-runtime-负责什么)
 - [2. 技术栈、模块与启动顺序](#2-技术栈模块与启动顺序)
-- [3. 核心对象和版本规则](#3-核心对象和版本规则)
-- [4. Agent 与 Skill 如何发布](#4-agent-与-skill-如何发布)
+- [3. 核心对象和实时配置](#3-核心对象和实时配置)
+- [4. Agent 与 Skill 如何保存](#4-agent-与-skill-如何保存)
 - [5. 一次 Run 的完整执行链](#5-一次-run-的完整执行链)
 - [6. Deep Agents、模型和 MCP 的装配](#6-deep-agents模型和-mcp-的装配)
 - [7. 数据模型、RLS 与事务](#7-数据模型rls-与事务)
@@ -22,14 +22,14 @@
 
 ## 1. Runtime 负责什么
 
-**Runtime 是 Agent 配置和执行状态的权威服务。** 它既管理 Agent/Skill 草稿和发布版本，也负责会话、模型调用、工具编排、Run 状态及工具审计。
+**Runtime 是 Agent 配置和执行状态的权威服务。** 它既管理 Agent/Skill 当前配置和绑定，也负责会话、模型调用、工具编排、Run 状态及工具审计。
 
-Web 发来“当前用户在某个会话里说了一句话”，Runtime 自己决定该会话对应哪个 AgentVersion、使用什么模型、Prompt、Skill 和工具。Web 不需要也不能在每次 Run 里提交完整 Agent 配置。
+Web 发来“当前用户在某个会话里说了一句话”，Runtime 自己决定该会话对应哪个 Agent、使用什么模型、Prompt、Skill 和工具。Web 不需要也不能在每次 Run 里提交完整 Agent 配置。
 
 ```mermaid
 flowchart LR
   W[Web：身份和界面] --> A[app.ts：HTTP、权限、SSE]
-  A --> C[modules/agents + skills：配置和发布]
+  A --> C[modules/agents + skills：当前配置]
   A --> T[modules/threads：用户会话]
   A --> R[modules/runs：执行生命周期]
   C --> D[(runtime_db)]
@@ -38,11 +38,9 @@ flowchart LR
   R --> E[modules/execution：SDK 装配]
   E --> M[OpenAI 兼容模型]
   E -->|MCP| WT[Web：工具实现]
-  C --> CAT[modules/tools：工具目录投影]
-  CAT -->|HTTP| WT
 ```
 
-Web 侧实现入口现位于 `src/lib/services/`：[Catalog](../bioaz-agent-web/src/lib/services/tools/catalog.ts)、[MCP](../bioaz-agent-web/src/lib/services/tools/mcp.ts)、[BFF 代理](../bioaz-agent-web/src/lib/services/runtime/proxy.ts)。Web 的 Server Action 仍位于 `src/actions/`；此次目录迁移不改变 Runtime 的 HTTP、身份头或 MCP 合同。
+Web 侧的 [MCP](../bioaz-agent-web/src/lib/services/tools/mcp.ts) 负责工具执行；[BFF](../bioaz-agent-web/src/lib/runtime-gateway/proxy.ts) 负责浏览器转发。Web Server Action 位于 src/actions/。
 
 Runtime 不负责浏览器登录、密码、User 管理和工具实现代码，不直接访问 `web_db`。它接受 Web 的可信身份头，使用自身数据库保存业务配置和用户内容；调用工具时，再把 Run 的 scope 发送给 Web MCP。
 
@@ -54,35 +52,34 @@ Runtime 不负责浏览器登录、密码、User 管理和工具实现代码，�
 
 版本依据 [package.json](./package.json) 和 [pnpm-lock.yaml](./pnpm-lock.yaml)。
 
-| 技术 | 仓库声明 | 用途 |
-| --- | --- | --- |
-| Node.js / pnpm | Node ≥24 / pnpm 10.15.1 | 服务运行与依赖安装 |
-| TypeScript / Express | 5.9.3 / 5.2.1 | HTTP 服务和类型检查 |
-| Deep Agents / LangChain | 1.13.3 / 1.5.10 | Agent 执行和回调 |
-| `@langchain/openai` | 1.3.0 | ChatOpenAI 模型适配 |
-| `@langchain/mcp-adapters` | 1.1.4 | Web MCP 工具发现和调用 |
-| PostgreSQL / pg | 本地由 Web Compose 提供 PostgreSQL 16.4 / pg 8.23.0 | 配置、版本、会话、审计，直接 SQL，无 ORM |
-| Zod / Helmet | 4.5.4 / 8.1.0 | 参数验证、安全响应头 |
-| Vitest | 4.0.18 | 合同与数据库隔离测试 |
-| LangSmith | 0.9.0，含 pnpm override | 已安装 SDK 依赖；应用未单独实现追踪管理模块 |
+| 技术                      | 仓库声明                                            | 用途                                        |
+| ------------------------- | --------------------------------------------------- | ------------------------------------------- |
+| Node.js / pnpm            | Node ≥24 / pnpm 10.15.1                             | 服务运行与依赖安装                          |
+| TypeScript / Express      | 5.9.3 / 5.2.1                                       | HTTP 服务和类型检查                         |
+| Deep Agents / LangChain   | 1.13.3 / 1.5.10                                     | Agent 执行和回调                            |
+| `@langchain/openai`       | 1.3.0                                               | ChatOpenAI 模型适配                         |
+| `@langchain/mcp-adapters` | 1.1.4                                               | Web MCP 工具发现和调用                      |
+| PostgreSQL / pg           | 本地由 Web Compose 提供 PostgreSQL 16.4 / pg 8.23.0 | 配置、会话、审计，直接 SQL，无 ORM    |
+| Zod / Helmet              | 4.5.4 / 8.1.0                                       | 参数验证、安全响应头                        |
+| Vitest                    | 4.0.18                                              | 合同与数据库隔离测试                        |
+| LangSmith                 | 0.9.0，含 pnpm override                             | 已安装 SDK 依赖；应用未单独实现追踪管理模块 |
 
 ### 2.2 模块责任
 
-| 文件 | 关键符号 | 责任 |
-| --- | --- | --- |
-| [src/server.ts](./src/server.ts) | 进程入口、`shutdown` | dotenv、监听、首次 Catalog 同步、关闭连接池 |
-| [src/app.ts](./src/app.ts) | `createApp`, `sendEvent` | 路由装配、请求解析、权限链、SSE 输出 |
-| [src/config/index.ts](./src/config/index.ts) | `config` | 环境变量校验和进程内配置缓存 |
-| [src/database/index.ts](./src/database/index.ts) | `query`, `transaction`, `withUser` | 连接池、事务和 RLS 上下文 |
-| [src/http/internal-network.ts](./src/http/internal-network.ts) | `internalIdentityMiddleware`, `adminOnly`, `internalMcpHeaders` | 接收 Web 身份，生成 Catalog/MCP 请求头 |
-| [src/modules/agents/service.ts](./src/modules/agents/service.ts) | `publishAgent`, `loadAgentVersion`, `assertAgentRunnable` | 草稿、快照、配置缓存、Agent 启停判断 |
-| [src/modules/skills/service.ts](./src/modules/skills/service.ts) | `publishSkill` | 文本 Skill 草稿和不可变版本 |
-| [src/modules/tools/catalog-service.ts](./src/modules/tools/catalog-service.ts) | `refreshToolCatalog` | Web 工具目录校验和本地投影 |
-| [src/modules/threads/service.ts](./src/modules/threads/service.ts) | `createThread`, `getThread`, `loadThreadForRun`, `deleteThread` | 按用户读取与写入会话 |
-| [src/modules/runs/service.ts](./src/modules/runs/service.ts) | `runThread`, `cancelRun`, `RunEvent` | 并发控制、持久化、审计、取消、事件 |
-| [src/modules/execution/deep-agent-runner.ts](./src/modules/execution/deep-agent-runner.ts) | `executeDeepAgent`, `RunObserver` | 装配模型与 MCP，将 SDK 回调映射到平台 |
-| [src/shared/contracts.ts](./src/shared/contracts.ts) | `runRequestSchema` | Run body 的严格合同 |
-| [src/shared/errors.ts](./src/shared/errors.ts) | `AppError`, `errorMiddleware` | JSON 错误映射 |
+| 文件                                                                                       | 关键符号                                                        | 责任                                        |
+| ------------------------------------------------------------------------------------------ | --------------------------------------------------------------- | ------------------------------------------- |
+| [src/server.ts](./src/server.ts)                                                           | 进程入口、`shutdown`                                            | dotenv、监听、关闭连接池 |
+| [src/app.ts](./src/app.ts)                                                                 | `createApp`, `sendEvent`                                        | 路由装配、请求解析、权限链、SSE 输出        |
+| [src/config/index.ts](./src/config/index.ts)                                               | `config`                                                        | 环境变量校验和进程内配置缓存                |
+| [src/database/index.ts](./src/database/index.ts)                                           | `query`, `transaction`, `withUser`                              | 连接池、事务和 RLS 上下文                   |
+| [src/http/internal-network.ts](./src/http/internal-network.ts)                             | `internalIdentityMiddleware`, `adminOnly`, `internalMcpHeaders` | 接收 Web 身份，生成 MCP 请求头      |
+| [src/modules/agents/service.ts](./src/modules/agents/service.ts)                           | `createAgent`, `updateAgent`, `loadAgentConfiguration`       | 当前配置、事务绑定、运行快照与状态校验        |
+| [src/modules/skills/service.ts](./src/modules/skills/service.ts)                           | `createSkill`, `updateSkill`, `deleteSkill`                                                  | 文本 Skill 当前内容与软删除                 |
+| [src/modules/threads/service.ts](./src/modules/threads/service.ts)                         | `createThread`, `getThread`, `loadThreadForRun`, `deleteThread` | 按用户读取与写入会话                        |
+| [src/modules/runs/service.ts](./src/modules/runs/service.ts)                               | `runThread`, `cancelRun`, `RunEvent`                            | 并发控制、持久化、审计、取消、事件          |
+| [src/modules/execution/deep-agent-runner.ts](./src/modules/execution/deep-agent-runner.ts) | `executeDeepAgent`, `RunObserver`                               | 装配模型与 MCP，将 SDK 回调映射到平台       |
+| [src/shared/contracts.ts](./src/shared/contracts.ts)                                       | `runRequestSchema`                                              | Run body 的严格合同                         |
+| [src/shared/errors.ts](./src/shared/errors.ts)                                             | `AppError`, `errorMiddleware`                                   | JSON 错误映射                               |
 
 目录约定如下：`app.ts` 和 `server.ts` 只做组合与启动；业务能力进入 `modules/<业务>/`；配置、数据库和 HTTP 信任边界分别进入 `config/`、`database/`、`http/`；无业务归属的合同和错误进入 `shared/`。新增业务时优先建立独立模块目录，不把新 service 平铺回 `src/`。
 
@@ -94,98 +91,27 @@ Runtime 不负责浏览器登录、密码、User 管理和工具实现代码，�
 2. `config()` 用 Zod 校验配置，创建最大 15 个连接的 PostgreSQL Pool。
 3. `createApp()` 装配 Helmet、1 MB JSON body 限制、健康路由、身份中间件和业务路由。
 4. 监听 `HOST:PORT`，默认 `127.0.0.1:4000`。
-5. 异步调用 `refreshToolCatalog()`；失败只记录 warning，不阻止服务启动。
-6. SIGINT/SIGTERM 调用 `server.close()` 和 `runtimePool.end()`。
+5. SIGINT/SIGTERM 调用 `server.close()` 和 `runtimePool.end()`。
 
 `/healthz` 返回进程存活，`/readyz` 只执行 `SELECT 1`。它们不检查迁移版本、工具目录、模型连通性，也不证明整个对话链路可用。启动不自动迁移或 seed。
 
-## 3. 核心对象和版本规则
+## 3. 核心对象和实时配置
 
-### 3.1 先区分六个对象
+AgentDefinition、SkillDefinition 保存当前字段；AgentSkillBinding 和 AgentToolBinding 保存有序关系。Thread 只固定 Agent 身份，Run 不保存配置版本。定义的 enabled 和 deleted_at 决定新会话/新 Run 是否可用。
 
-| 对象 | 大白话 | 是否可改 |
-| --- | --- | --- |
-| AgentDefinition | 后台正在编辑的 Agent 档案和草稿 | 可以 |
-| AgentVersion | 某次发布后盖章的配置快照 | 普通应用路径不能修改或删除 |
-| SkillDefinition / SkillVersion | 可编辑的指令模板 / 已发布的文本副本 | 草稿可改，版本不可变 |
-| Thread | 一个用户的连续对话，创建时选定 AgentVersion | 内容可增长，但版本不能换绑 |
-| Message | 用户或助手的一条持久化发言 | 当前流程写入文本 JSON |
-| Run | 处理一次用户输入的执行尝试 | 从 running 收尾到终态 |
+每次 Run 在占用会话后，通过 `loadAgentConfiguration()` 的一条聚合 SQL 读取一致快照，包括 Agent 字段、全部 Skill 的状态与内容、全部 Tool key。没有跨 Run 的配置缓存；已开始的 Run 不受之后的 Agent/Skill 保存影响。Tool 在 Web MCP 调用前仍复查当前状态。
 
-ToolCatalogProjection 是 Runtime 保存的 Web 目录投影，不是工具定义的最终权威；真正执行代码位于 Web。
+保存立即影响所有既有会话的下一次 Run；历史 Run 不再保证配置复现。术语见 [CONTEXT.md](../bioaz-agent-web/CONTEXT.md)，决策见 [ADR 0006](../bioaz-agent-web/docs/adr/0006-live-agent-configuration.md)。
 
-### 3.2 版本如何影响用户
+## 4. Agent 与 Skill 如何保存
 
-假设用户 A 创建会话时使用 Agent v1，管理员随后把 Prompt 改成 v2 并发布：
+Agent 创建/更新使用 `agentInputSchema`，字段与 `agent_skills`、`agent_tools` 在同一事务中写入；更新先锁住 Agent 行，再删除并重建有序关系。保存不检查 Skill 启用或删除状态、Tool 是否存在，以及模型是否在白名单。请求格式、主键、本地 Skill 外键和事务仍生效；伪造 Skill UUID 被数据库拒绝。
 
-- 用户 A 的原会话继续使用 v1。
-- 此后新建的会话使用 v2。
-- 修改 Skill 草稿不会改变已发布 SkillVersion，也不会改变旧 AgentVersion。
-- 发布新 Skill 后，还需要重新发布绑定它的 Agent，新的 AgentVersion 才会复制新 Skill 内容。
-- 停用 Agent 会阻止旧会话和新会话的后续 Run；它不改变历史快照。
+Skill 保存直接写 `content`。删除 Agent/Skill 采用软删除并设置 enabled=false，关系保留；删除 Skill 不再检查是否被绑定。管理员列表排除软删除项，Agent DTO 保留原有 skillIds/toolKeys，管理界面展示失效绑定并允许明确解除。
 
-Agent 快照保存 name、description、system_prompt、model_id，以及 Skill 内容和 Tool 的 Schema/hash。工具实现代码和模型服务本身没有被制成不可变产物，因此“配置可追溯”不能理解为任何时候都能完全复现同一模型输出。
+新 Run 检查 Agent 状态、模型白名单及所有绑定 Skill；无效 Skill 返回 `AGENT_SKILL_BINDING_INVALID`。Tool 可用性由 Web MCP 统一检查，Runtime 不保存 Tool 主数据或投影。
 
-[0002](./db/migrations/0002_immutable_published_versions.sql) 和 [0004](./db/migrations/0004_single_owner_connection.sql) 共同形成当前版本不可变规则；[0003](./db/migrations/0003_pin_thread_agent_version.sql) 与 0004 约束 Thread 不换绑版本。应看完整迁移链，不能只读早期 migration 推断当前权限。
-
-### 3.3 缓存与实时开关
-
-`loadAgentVersion()` 用进程内 Map 按 AgentVersion ID 缓存装配后的配置。它缓存的是 Prompt、modelId、Skill 文本、Tool key/hash 等普通数据，不是共享的 DeepAgent 或 MCP 连接。
-
-每次 Run 仍调用 `assertAgentRunnable()` 查询当前 Agent enabled；每次工具执行仍由 Web 检查当前 Tool enabled/hash。这解释了为什么旧版本配置不变，启停开关仍可作用于它。
-
-缓存没有 TTL、容量上限或跨进程同步。正常版本不可变，因此无需因草稿编辑而刷新；若维护操作绕过保护修改版本，现有进程缓存不会自动同步。
-
-## 4. Agent 与 Skill 如何发布
-
-### 4.1 Skill 发布
-
-[src/modules/skills/service.ts](./src/modules/skills/service.ts) 的 `publishSkill(id)` 在事务中执行：
-
-1. 用 `pg_advisory_xact_lock(hashtext('skill:' + id))` 串行化同一 Skill 的发布。
-2. `FOR UPDATE` 锁定草稿，检查存在且 enabled。
-3. 计算当前最大 version + 1。
-4. 对 content 做 SHA-256，插入 `skill_versions`。
-5. 更新 `skill_definitions.latest_published_version_id`。
-
-name、description、content 都写入版本，但 content_hash 只针对 content。Skill 当前是 Markdown 指令文本，不是可上传执行的脚本包。
-
-### 4.2 Agent 发布
-
-```mermaid
-sequenceDiagram
-  participant W as Web 管理页
-  participant A as Runtime publishAgent
-  participant C as Web Catalog
-  participant D as runtime_db
-  W->>A: 发布 Agent 草稿
-  A->>C: 强制刷新工具目录
-  C-->>A: 已校验的工具及 Schema hash
-  A->>D: 更新 ToolCatalogProjection
-  A->>D: 开始发布事务，锁定 Agent
-  A->>D: 校验模型、绑定的 Skill/Tool
-  A->>D: 插入 AgentVersion 与 Skill/Tool 副本
-  A->>D: 更新 latest_published_version_id，提交
-  A-->>W: 201，版本 ID 和版本号
-```
-
-[src/modules/agents/service.ts](./src/modules/agents/service.ts) 中的 `publishAgent()` 先刷新 Catalog，再开启发布事务。即使 Agent 没有绑定工具，当前实现也会请求 Web Catalog。投影刷新与 Agent 发布是两个事务，发布失败不会回滚之前的目录同步。
-
-发布事务使用 `agent:<id>` 的 advisory lock 和草稿行锁，检查 Agent enabled、模型在 allowlist、Skill 和 Tool 可用，并复制按 position 排序的绑定。
-
-保存草稿时，数据库外键约束要求 Skill ID 和 tool key 已存在；目录中尚不存在的新工具需要先同步。草稿字段限制见 `agentInputSchema`：名称 100、描述 500、Prompt 100,000 字符，最多 20 个 Skill、50 个 Tool。
-
-工具缺失或停用会因绑定数量不一致返回 `TOOL_UNKNOWN_OR_DISABLED`。Skill 停用会触发 `SKILL_NOT_PUBLISHED_OR_DISABLED`；当前 Skill 查询使用 LEFT JOIN，仅比较行数，**启用但从未发布的 Skill 可能进入后续非空约束错误，而非返回该业务错误码**。团队联调应先发布 Skill；本文记录现状，不把期望行为写成已实现保证。
-
-配置删除由 `deleteAgent()` / `deleteSkill()` 执行，写入定义表的 `deleted_at` 并设置 `enabled=false`。管理列表、编辑、发布及新会话入口过滤已删除定义；不存在、重复删除、已删除后的编辑/发布返回 404，DELETE 的 ID 使用 UUID 校验。数据库 CHECK 保证已删除定义不能启用。历史版本与会话不级联删除，`loadAgentVersion()` 仍可加载原配置；新 Run 的 `assertAgentRunnable()` 会拒绝已删除 Agent，已在执行的 Run 不自动取消。
-
-Agent 删除事务清除草稿的 Skill/Tool 绑定；Skill 删除先用 `FOR UPDATE` 锁定定义，发现草稿绑定就返回 `409 SKILL_IN_USE`，要求先解除绑定。`replaceBindings()` 对待绑定 Skill 按 ID 顺序加 `FOR SHARE` 锁并检查未删除，防止并发新增绑定绕过删除检查；绑定已删除 Skill 返回 `409 SKILL_NOT_AVAILABLE`。新会话读取 Agent 时同样持有共享行锁，串行化与删除之间的先后关系。旧 AgentVersion 的 Skill 内容副本不受删除影响。
-
-### 4.3 Tool Catalog 投影
-
-[src/modules/tools/catalog-service.ts](./src/modules/tools/catalog-service.ts) 请求 Web 的 `/api/internal/tools/catalog`，请求超时为固定 10 秒。响应逐项通过 Zod 验证：key、displayName、description、inputSchema、64 位 schemaHash、enabled、catalogRevision。
-
-成功后在事务中 upsert；本地存在但已不在远端列表的工具设为 disabled，不直接删除，以保留已有绑定关系。目录拉取失败转换为 `503 TOOL_CATALOG_UNAVAILABLE`；格式错误由 Zod 路径处理。当前没有后台定时同步或自动重试循环。
+普通 Agent 列表直接返回 enabled 且未删除的当前定义。没有发布路由、发布按钮、版本号或目录同步步骤。
 
 ## 5. 一次 Run 的完整执行链
 
@@ -193,24 +119,22 @@ Agent 删除事务清除草稿的 Skill/Tool 绑定；Skill 删除先用 `FOR UP
 
 入口是 `POST /v1/threads/:id/runs` → [runThread()](./src/modules/runs/service.ts)。
 
-1. 严格校验 `{ message, client_message_id }`；不接受用户、模型、Prompt 或工具覆盖值。
-2. `loadThreadForRun(userId, threadId)` 在用户 RLS 上下文中读取 Thread 和消息。
-3. `assertAgentRunnable()` 检查 Agent 当前仍启用，版本确实属于该 Agent。
-4. `loadAgentVersion()` 读取或复用不可变配置缓存。
-5. 生成新的 Run UUID。
-6. 在一个 `withUser` 事务中插入 running Run、用户 Message，更新 Thread 标题与更新时间。
-7. 将 AbortController 放入本进程 `activeRuns`，关联连接中断和 Run 超时，发送 `run.started`。
+1. 校验只包含 message 与 client_message_id 的请求，按当前用户 RLS 读取 Thread。
+2. 在 `withUser` 事务中插入 running Run，取得单会话运行权。
+3. 使用同一 client 的一条 SQL 读取当前 Agent、Skill 和关系，固定为本次 Run 配置。
+4. 配置业务校验失败时暂存 AppError，仍提交 Run、用户 Message、标题更新；基础设施或 SQL 错误则回滚。
+5. 注册取消与超时，发送 run.started；配置错误进入统一 failed 收尾，不调用模型。成功则加载历史并执行。
 
-用户 Message、Run 和标题更新在同一事务内，要么全部成功，要么回滚。并发约束失败不会留下该事务中的用户消息。
+绑定失败的 Run 和用户消息可持久化追踪，重复 client_message_id 仍拒绝。普通用户不可见的 Thread、请求格式错误或并发占用失败发生在 Run 建立前，不产生新的执行记录。
 
 ### 5.2 并发和幂等靠什么保证
 
 SQL 中有两层唯一性：
 
-| 约束 | 保证 | 对调用者的实际表现 |
-| --- | --- | --- |
-| `UNIQUE(user_id, thread_id, client_message_id)` | 同一用户、会话、输入键只能保存一个 Run | 重复提交被拒绝 |
-| `one_active_run_per_thread`，仅覆盖 queued/running | 同一会话最多一个活动 Run | 第二个并发请求被拒绝 |
+| 约束                                               | 保证                                   | 对调用者的实际表现   |
+| -------------------------------------------------- | -------------------------------------- | -------------------- |
+| `UNIQUE(user_id, thread_id, client_message_id)`    | 同一用户、会话、输入键只能保存一个 Run | 重复提交被拒绝       |
+| `one_active_run_per_thread`，仅覆盖 queued/running | 同一会话最多一个活动 Run               | 第二个并发请求被拒绝 |
 
 `runThread()` 把插入事务中的 `23505` 映射为 `RUN_ALREADY_EXISTS`，因此当前错误码不区分“重复幂等键”和“另一个 Run 正在运行”。它不返回已有 Run 结果，也不自动重放已有 SSE。
 
@@ -224,7 +148,7 @@ SQL 中有两层唯一性：
 
 - `onToolStart`：为 SDK 调用 ID 分配新的审计 UUID，保存 arguments、running 状态，再发 `tool.started`。
 - `onToolEnd`：保存 result 和 finished_at，改为 completed，再发 `tool.completed`。
-- `onToolError`：保存 failed 和 error_code，再发送 `tool.failed`；事件仅包含调用 ID 和工具名，不暴露内部错误。Agent 可能处理工具错误后继续回复，因此工具终态独立于 Run 终态。
+- `onToolError`：保存 failed 和 error_code，再发送 `tool.failed`；事件仅包含调用 ID 和工具名，不暴露内部错误。普通业务工具错误允许 Agent 恢复；绑定失效会终止 Run。
 - 文本 callback：立即发送 `message.delta`，不会每个 token 写数据库。
 
 SSE 中 `toolCallId` 是平台审计 ID，不是 SDK callback ID，也不保证等于模型提供的 tool call ID。排查时应沿 `tool_call_audits.run_id` 关联 Run。
@@ -241,24 +165,19 @@ SSE 中 `toolCallId` 是平台审计 ID，不是 SDK callback ID，也不保证�
 
 ### 6.1 每个 Run 重新装配
 
-[src/modules/execution/deep-agent-runner.ts](./src/modules/execution/deep-agent-runner.ts) 的执行顺序：
+[执行器](./src/modules/execution/deep-agent-runner.ts) 每次新建 `MultiServerMCPClient`，HTTP 指向 MCP_URL，禁用 SSE fallback，使用 userId、runId、agentId 与 toolKeys 建立上下文。
 
-1. 创建本 Run 专用 `MultiServerMCPClient`，HTTP transport 指向 MCP_URL，禁用 automatic SSE fallback。
-2. 请求头携带 User ID、Run ID、AgentVersion ID 及快照中的工具 key/hash。
-3. `getTools()` 发现工具，与期望 key 集合做严格集合比较；不同则抛 `MCP_TOOL_SET_MISMATCH`。
-4. 创建 ChatOpenAI：使用 Runtime 的 API Key/baseURL、AgentVersion 的 modelId、temperature=0、streaming=true。
-5. 创建 DeepAgent，传入 name、model、发现的 tools、拼接后的 systemPrompt，`checkpointer: false`。
-6. 传入最近的 user/assistant 消息，过滤 role=tool；invoke 配置 AbortSignal、callback、`recursionLimit = MAX_AGENT_STEPS * 2 + 1`。
-7. 取结果中最后一条带文本的 AI 消息作为最终回答。若没有 token callback 输出，则补发完整 finalText；无最终文本时报 `EMPTY_AGENT_RESPONSE`。
-8. finally 关闭 MCP client，关闭错误被忽略。
+Web 对全部请求 key 执行一致性检查后返回 tools/list；Runtime 不再维护版本 Hash 或版本工具集合比较。建连失败发生在调用模型前。SDK 包装的明确绑定错误归一为 `AGENT_TOOL_BINDING_INVALID`，网络错误保持原语义。
 
-`MAX_AGENT_STEPS` 是平台配置名，实际映射到 LangGraph 递归限制，并不精确等价于工具调用次数或模型请求次数。
+ChatOpenAI 使用本次配置的 modelId、temperature=0、streaming=true；DeepAgent 使用当前 Prompt 与 Skill、`checkpointer: false`。递归限制为 `MAX_AGENT_STEPS * 2 + 1`，不等同于精确工具调用次数。
+
+工具调用中绑定失效触发专用 AbortController，中止后续步骤；即使模型试图恢复回答，Run 仍失败。普通业务工具错误仍允许恢复。最终无有效文本报 EMPTY_AGENT_RESPONSE，finally 关闭 MCP。
 
 ### 6.2 平台 Skill 如何进入模型
 
-`skillPrompt()` 将快照里的 Skill 名称、描述和内容追加到 systemPrompt 后的 `# Published skills` 区段。当前没有把平台 Skill 配置传给 SDK 的 `skills` 文件目录参数，也没有扫描 SKILL.md、挂载脚本或执行管理员上传文件。
+`skillPrompt()` 将快照里的 Skill 名称、描述和内容追加到 systemPrompt 后的 `# Skills` 区段。当前没有把平台 Skill 配置传给 SDK 的 `skills` 文件目录参数，也没有扫描 SKILL.md、挂载脚本或执行管理员上传文件。
 
-Prompt 拼接不是权限实现。Tool scope、版本判断、用户隔离和发布控制都在外层代码或数据库里执行。
+Prompt 拼接不是权限实现。Tool scope、运行配置校验和用户隔离都在外层代码或数据库里执行。
 
 ### 6.3 SDK 默认能力与平台能力要分开看
 
@@ -284,34 +203,20 @@ LLM callback 会汇总调用期间的 token，最终保存的却是最后一条�
 
 ```mermaid
 erDiagram
-  agent_definitions ||--o{ agent_versions : publishes
-  skill_definitions ||--o{ skill_versions : publishes
-  agent_versions ||--o{ agent_version_skills : freezes
-  skill_versions ||--o{ agent_version_skills : copied_into
-  agent_versions ||--o{ agent_version_tools : freezes
-  agent_versions ||--o{ threads : selected_at_creation
+  agent_definitions ||--o{ agent_skills : binds
+  skill_definitions ||--o{ agent_skills : referenced_by
+  agent_definitions ||--o{ agent_tools : allows
+  agent_definitions ||--o{ threads : fixed_identity
   threads ||--o{ runs : contains
   threads ||--o{ messages : contains
   runs ||--o{ tool_call_audits : records
 ```
 
-图只表达主要归属关系；准确字段和外键以迁移为准。
+`agent_definitions` 保存 system_prompt、model_id、enabled、deleted_at；`skill_definitions` 保存 content、enabled、deleted_at。关系表保留 position；agent_skills 对本地 Skill 有外键，agent_tools.tool_key 没有跨库外键。
 
-| 表或表组 | 关键内容 | 访问方式 |
-| --- | --- | --- |
-| `agent_definitions`, `skill_definitions` | 草稿、enabled、deleted_at、latest_published_version_id | 全局配置；写路由要求管理员 |
-| `agent_draft_skills`, `agent_draft_tools` | 草稿绑定、position | Agent 编辑时整组替换 |
-| `skill_versions`, `agent_versions` | 版本号、发布快照、发布时间 | 普通应用路径不可更新/删除 |
-| `agent_version_skills` | SkillVersion ID 及内容副本 | 运行时使用此副本 |
-| `agent_version_tools` | Tool key、输入 Schema、hash 等副本 | 运行时发送 key/hash；真正函数在 Web |
-| `tool_catalog_projection` | Web 同步数据和 synced_at | 发布校验和工具列表 |
-| `threads` | user_id、agent_id、agent_version_id、title | 用户 RLS |
-| `messages` | user_id、thread_id、run_id、role、content JSONB | 用户 RLS；目前写入 `{ "text": "..." }` |
-| `runs` | client_message_id、agent_version_id、status、时间、error_code | 用户 RLS |
-| `tool_call_audits` | run_id、tool_key、arguments/result、状态、错误 | 用户 RLS |
-| `schema_migrations` | 文件名、checksum、执行时间 | 迁移账本 |
+Thread 保留 user_id、agent_id、title；Run 保留 thread_id、client_message_id、status、时间与 error_code。Message、Tool Audit 与用户 RLS 结构继续保留。没有版本表或 Tool 投影。Web 的 users 与 tool_definitions 不在 Runtime 数据库中。
 
-Runtime 没有 users 表，也没有跨库用户外键。`user_id` 来自 Web 的身份上下文；角色不持久化成 Runtime 用户档案。
+`schema_migrations` 继续记录迁移文件、checksum 和执行时间。
 
 ### 7.2 用户隔离的实际链路
 
@@ -336,28 +241,19 @@ Web 登录会话
 
 应用和迁移当前共用 `bioaz_runtime_owner` 的 DATABASE_URL。初始化角色是 NOSUPERUSER、NOBYPASSRLS；配合 FORCE RLS，普通应用查询仍受隔离。
 
-迁移 0004 将早期“owner 自动绕过”的规则改成事务局部 `app.maintenance='on'` 才能进入维护路径。维护标志也允许版本表修改和 Thread 换绑，普通请求不会设置它。
+迁移 0004 将早期“owner 自动绕过”的规则改成事务局部 `app.maintenance='on'` 才能进入维护路径。维护标志允许 Thread 换绑，普通请求不会设置它。
 
 这是受信代码必须遵守的访问约定，不能抵抗拿到 owner 凭证后主动修改表或策略的主体。集成测试、维护迁移可以使用该标志；新业务路由不要借它绕过用户隔离。
 
 ### 7.4 迁移历史与永久删除
 
-| 迁移 | 当前意义 |
-| --- | --- |
-| [0001_initial.sql](./db/migrations/0001_initial.sql) | 初始配置、会话、审计结构及基础约束 |
-| [0002_immutable_published_versions.sql](./db/migrations/0002_immutable_published_versions.sql) | 发布版本 UPDATE/DELETE 保护 |
-| [0003_pin_thread_agent_version.sql](./db/migrations/0003_pin_thread_agent_version.sql) | Thread 的 Agent 与版本不能改绑 |
-| [0004_single_owner_connection.sql](./db/migrations/0004_single_owner_connection.sql) | 单 owner 连接，维护标志，撤销旧 app 角色权限 |
-| [0005_remove_thread_trash.sql](./db/migrations/0005_remove_thread_trash.sql) | 移除 Thread 的 deleted_at、purge_after 和清理函数 |
-| [0006_delete_admin_definitions.sql](./db/migrations/0006_delete_admin_definitions.sql) | Agent/Skill 定义增加删除标记及“已删除必须停用”约束，保留版本和会话关系 |
+历史 0001–0006 不可修改。追加 [0007_live_agent_configuration.sql](./db/migrations/0007_live_agent_configuration.sql)：清空用户授权的全部配置和会话业务表，移除版本和投影结构，重命名当前字段及关系表，重建只锁定 Thread.agent_id 的触发器。
 
-部署配置删除接口前先执行标准 `db:migrate`，追加 0006，不修改已应用迁移。该标记仅用于 Agent/Skill 定义，不恢复 Thread 回收站。
+配套 Web 迁移只删除 catalog_revision，完整保留 Tool 记录、当前 Schema、实现关联、启用状态和账号认证数据。迁移账本保留；不从发布版本回填，也不创建历史归档表。
 
-当前 `DELETE /v1/threads/:id` 是物理删除，由外键级联删除 Messages、Runs 和工具审计，没有回收站、恢复或定时清理功能。0005 在发现旧回收站中仍有数据时会主动失败，需要先确认并处理遗留数据，不能跳过账本或直接修改 checksum。
+上线顺序：停止接收新 Run、排空或明确终止在途运行；备份两库并记录行数；同时升级两端数据库及服务；确认 Tool 主数据逐字段不变后再开放入口。回滚恢复两套备份和旧服务，不能仅回滚代码。迁移执行器逐文件事务维护 checksum，不支持并发执行或自动 down migration。
 
-删除接口未在服务端检查 activeRuns；Web 只在当前聊天运行中禁用删除按钮。因此“不能删除运行中的会话”不是后端不变量，其他客户端的并发删除可能影响 Run 后续持久化。
-
-迁移脚本按文件名排序、逐文件事务、SHA-256 校验历史；没有自动 down migration，也没有全局迁移并发锁。新结构追加 migration，禁止用修改旧 SQL 的方式绕过 drift。
+日常 Thread 删除仍为物理级联删除消息、Run 和审计；没有回收站。API 目前不阻止其他客户端并发删除运行中会话，此限制仍需在调用侧理解。
 
 ## 8. HTTP、身份与 SSE 契约
 
@@ -365,15 +261,15 @@ Web 登录会话
 
 所有 `/v1/*` 先经过 `internalIdentityMiddleware`，要求 Origin 等于 WEB_BASE_URL 的 origin，以及：
 
-| Header | 要求 |
-| --- | --- |
-| `x-bioaz-user-id` | UUID |
-| `x-bioaz-role` | user / admin |
+| Header                    | 要求                                            |
+| ------------------------- | ----------------------------------------------- |
+| `x-bioaz-user-id`         | UUID                                            |
+| `x-bioaz-role`            | user / admin                                    |
 | `x-bioaz-session-version` | 正整数；Runtime 只校验格式，不查询 Web 当前版本 |
 
 `/v1/admin/*` 还经过 `adminOnly`。Runtime 不解析浏览器 cookie，也不单独验证 Auth.js JWT。
 
-向 Web 发请求时：Catalog 带 Runtime Origin；MCP 另外带 `x-bioaz-user-id`、`x-bioaz-run-id`、`x-bioaz-agent-version-id`、`x-bioaz-tool-scope`。scope 是 `{ key, schemaHash }[]` 的 JSON 经 base64url 编码，没有签名。
+向 Web MCP 发请求时携带 Runtime Origin 和 `x-bioaz-user-id`、`x-bioaz-run-id`、`x-bioaz-agent-id`、`x-bioaz-tool-scope`。scope 是 `string[]`（最多 50 个 key，每个最多 100 字符） 的 JSON 经 base64url 编码，没有签名。
 
 Runtime Origin 由 `http://${HOST}:${PORT}` 拼接。HOST=0.0.0.0 时生成的 Origin 也会是该形式，不自动变成外部域名；部署时必须使 Web 的 ALLOWED_MCP_ORIGINS 与实际发出的头匹配。
 
@@ -381,35 +277,33 @@ Runtime Origin 由 `http://${HOST}:${PORT}` 拼接。HOST=0.0.0.0 时生成的 O
 
 ### 8.2 用户和健康接口
 
-| 方法 / 路径 | 请求或响应 | 说明 |
-| --- | --- | --- |
-| `GET /healthz` | `{ status: "ok" }` | 不经过 /v1 身份链 |
-| `GET /readyz` | `{ status: "ready" }` | 只探测数据库连接 |
-| `GET /v1/agents` | `{ items: [...] }` | 全局已发布且启用 Agent |
-| `POST /v1/threads` | `{ agentId }` → 201 Thread | 固定当时最新发布版本 |
-| `GET /v1/threads` | `{ items: [...] }` | 当前用户会话，按 updated_at 倒序 |
-| `GET /v1/threads/:id` | Thread + messages | 当前用户完整持久化消息 |
-| `DELETE /v1/threads/:id` | `{ id }` | 当前用户永久删除 |
-| `POST /v1/threads/:id/runs` | 严格 Run body → SSE | 处理一次输入 |
-| `POST /v1/runs/:id/cancel` | `{ id, status }` | 发取消信号或返回已有终态 |
-| `GET /v1/capabilities/models` | `{ items: string[] }` | 配置中的精确模型 allowlist |
+| 方法 / 路径                   | 请求或响应                 | 说明                             |
+| ----------------------------- | -------------------------- | -------------------------------- |
+| `GET /healthz`                | `{ status: "ok" }`         | 不经过 /v1 身份链                |
+| `GET /readyz`                 | `{ status: "ready" }`      | 只探测数据库连接                 |
+| `GET /v1/agents`              | `{ items: [...] }`         | 全局启用且未删除 Agent           |
+| `POST /v1/threads`            | `{ agentId }` → 201 Thread | 固定 Agent 身份             |
+| `GET /v1/threads`             | `{ items: [...] }`         | 当前用户会话，按 updated_at 倒序 |
+| `GET /v1/threads/:id`         | Thread + messages          | 当前用户完整持久化消息           |
+| `DELETE /v1/threads/:id`      | `{ id }`                   | 当前用户永久删除                 |
+| `POST /v1/threads/:id/runs`   | 严格 Run body → SSE        | 处理一次输入                     |
+| `POST /v1/runs/:id/cancel`    | `{ id, status }`           | 发取消信号或返回已有终态         |
+| `GET /v1/capabilities/models` | `{ items: string[] }`      | 配置中的精确模型 allowlist       |
 
-当前没有分页参数、Run 查询/列表 API、审计查询 API、Thread 改名/换版本 API。列表数据量增长时，应先扩展合同再修改 UI，不能假设服务器已有分页行为。
+当前没有分页参数、Run 查询/列表 API、审计查询 API、Thread 改名/换绑 API。列表数据量增长时，应先扩展合同再修改 UI，不能假设服务器已有分页行为。
 
 ### 8.3 管理接口
 
-| 路径 | 方法 | body / 用途 |
+| 路径 | 方法 | 用途 |
 | --- | --- | --- |
-| `/v1/admin/agents` | GET / POST | 列表或创建草稿 |
-| `/v1/admin/agents/:id` | PUT / DELETE | 完整更新草稿与绑定；或删除入口并停用，成功返回 `{ id }` |
-| `/v1/admin/agents/:id/publish` | POST | 201 `{ id, agentId, version, publishedAt }` |
-| `/v1/admin/skills` | GET / POST | 列表或创建文本 Skill 草稿 |
-| `/v1/admin/skills/:id` | PUT / DELETE | 完整更新草稿；或删除无草稿绑定的 Skill，成功返回 `{ id }` |
-| `/v1/admin/skills/:id/publish` | POST | 创建 SkillVersion |
-| `/v1/admin/tool-catalog` | GET | 读取本地投影 |
-| `/v1/admin/tool-catalog/refresh` | POST | 刷新并返回目录数组 |
+| `/v1/admin/agents` | GET / POST | 当前定义列表或创建 |
+| `/v1/admin/agents/:id` | PUT / DELETE | 完整更新当前字段及关系，或软删除 |
+| `/v1/admin/skills` | GET / POST | 当前 Skill 列表或创建 |
+| `/v1/admin/skills/:id` | PUT / DELETE | 更新当前内容，或软删除并保留绑定 |
 
-Agent body：`name, description?, systemPrompt, modelId, enabled?, skillIds?, toolKeys?`。Skill body：`name, description?, content, enabled?`。可选字段有默认值，PUT 遗漏绑定数组会变成空数组，不能用它模拟只改一个字段的 PATCH。
+Agent body：name、description?、systemPrompt、modelId、enabled?、skillIds?、toolKeys?。Skill body：name、description?、content、enabled?。PUT 是完整更新；省略关系数组会使用空数组默认值，不应当作 PATCH。
+
+管理 DTO 不含 latestVersion/latestPublishedVersionId，Thread DTO 不含 agentVersionId。发布接口和 Tool Catalog 接口均已删除。
 
 ### 8.4 SSE 事件与错误
 
@@ -421,14 +315,14 @@ data: {"type":"run.started","runId":"..."}
 
 每条事件由 `event:`、JSON `data:` 和空行组成。定义位于 [RunEvent](./src/modules/runs/service.ts)，编码位于 [sendEvent](./src/app.ts)。
 
-| type | 字段 | 意义 |
-| --- | --- | --- |
-| `run.started` | runId | 已创建运行记录 |
-| `message.delta` | delta | 文本片段 |
+| type                                              | 字段             | 意义                                                     |
+| ------------------------------------------------- | ---------------- | -------------------------------------------------------- |
+| `run.started`                                     | runId            | 已创建运行记录                                           |
+| `message.delta`                                   | delta            | 文本片段                                                 |
 | `tool.started` / `tool.completed` / `tool.failed` | toolCallId, tool | 单次工具审计开始、完成、失败；不传递参数、结果或内部异常 |
-| `run.completed` | runId | 成功终态已持久化 |
-| `run.failed` | runId, error | 执行失败；创建前错误可能没有 runId |
-| `run.cancelled` | runId | 取消终态 |
+| `run.completed`                                   | runId            | 成功终态已持久化                                         |
+| `run.failed`                                      | runId, error     | 执行失败；创建前错误可能没有 runId                       |
+| `run.cancelled`                                   | runId            | 取消终态                                                 |
 
 body 校验发生在开启 SSE 之前，失败可得到 HTTP 400 JSON；后续执行检查在 `flushHeaders()` 后，错误通过 HTTP 200 中的 run.failed 表达。JSON 错误中间件将 AppError 映射到指定状态、ZodError 映射 400、唯一冲突映射 409，其余异常记录日志后返回 500。
 
@@ -453,16 +347,16 @@ stateDiagram-v2
 
 `cancelling` 是 cancel API 的临时响应文字，不是 runs.status 的合法数据库值。
 
-| 触发 | 实现与结果 |
-| --- | --- |
-| 用户点击停止 | `cancelRun` 找到本进程同用户 controller，abort reason=RUN_CANCELLED |
-| SSE 连接关闭 | `res.close` → connectionSignal → controller，reason=CLIENT_DISCONNECTED |
-| 总运行超时 | RUN_TIMEOUT_MS 定时器 abort，最终状态是 cancelled，error_code=RUN_TIMEOUT |
-| 工具请求超时 | MCP defaultToolTimeout；SDK 错误路径决定工具及最终 Run 结果 |
-| 模型/工具执行异常 | 无 abort 时 Run failed；错误 message 截断为 200 字符 |
-| 当前进程找不到活动 Run | 若 DB 已终态直接返回，否则 `RUN_NOT_ACTIVE_IN_THIS_PROCESS` |
+| 触发                   | 实现与结果                                                                |
+| ---------------------- | ------------------------------------------------------------------------- |
+| 用户点击停止           | `cancelRun` 找到本进程同用户 controller，abort reason=RUN_CANCELLED       |
+| SSE 连接关闭           | `res.close` → connectionSignal → controller，reason=CLIENT_DISCONNECTED   |
+| 总运行超时             | RUN_TIMEOUT_MS 定时器 abort，最终状态是 cancelled，error_code=RUN_TIMEOUT |
+| 工具请求超时           | MCP defaultToolTimeout；SDK 错误路径决定工具及最终 Run 结果               |
+| 模型/工具执行异常      | 无 abort 时 Run failed；错误 message 截断为 200 字符                      |
+| 当前进程找不到活动 Run | 若 DB 已终态直接返回，否则 `RUN_NOT_ACTIVE_IN_THIS_PROCESS`               |
 
-Agent 停用只在新 Run 启动前检查，不会主动中断已运行的模型。Tool 停用在 MCP 发现与调用时复查；已执行出去的副作用没有自动撤销保证。Skill 停用不会让已经冻结的 Skill 文本从旧 AgentVersion 中消失。修改模型白名单只在创建、编辑、发布 Agent 时检查，旧版本 Run 没有额外重新检查 allowlist。
+Agent 停用只在新 Run 启动前检查，不会主动中断已运行的模型。Tool 停用在 MCP 发现与调用时复查；已执行出去的副作用没有自动撤销保证。Skill 停用或删除影响下一次 Run，已开始的运行保留内存内容。模型白名单在每次 Run 装配前检查。
 
 ### 9.2 当前恢复能力
 
@@ -480,20 +374,20 @@ Agent 停用只在新 Run 启动前检查，不会主动中断已运行的模型
 
 [src/config/index.ts](./src/config/index.ts) 首次读取时解析 process.env 并缓存。服务入口和迁移/假模型联调相关脚本按各自代码加载配置；`server.ts`、migrate、smoke:mcp 使用 dotenv/config 读取工作目录的 `.env`，已有进程环境优先。修改配置后需重启服务。
 
-| 变量 | 默认 / 要求 | 作用 |
-| --- | --- | --- |
-| `HOST`, `PORT` | 127.0.0.1 / 4000 | HTTP 监听，也参与发给 Web 的 Origin |
-| `DATABASE_URL` | 必填 | runtime_db 的 owner 连接 |
-| `WEB_BASE_URL` | http://127.0.0.1:3001 | Catalog 地址和可信 Web Origin |
-| `MCP_URL` | http://127.0.0.1:3001/api/mcp | 单一 Web MCP 服务地址 |
-| `OPENAI_BASE_URL` | 必填 URL | OpenAI 兼容模型端点 |
-| `OPENAI_API_KEY` | 必填非空 | 模型凭证，只在 Runtime 服务端使用 |
-| `ALLOWED_MODELS` | 必填，逗号分隔 | 管理表单可选及发布允许的精确 model ID |
-| `RUN_TIMEOUT_MS` | 120000 | 总 Run 中止定时器 |
-| `TOOL_TIMEOUT_MS` | 15000 | MCP 调用超时 |
-| `MAX_AGENT_STEPS` | 8，范围 1–64 | 转换为 recursionLimit |
-| `RUNTIME_DATABASE_TEST_URL` | 可选，仅测试文件读取 | 启用真实 PostgreSQL RLS 集成测试 |
-| `FAKE_OPENAI_PORT` | 4010，仅假模型脚本读取 | 本地假模型端口 |
+| 变量                        | 默认 / 要求                   | 作用                                  |
+| --------------------------- | ----------------------------- | ------------------------------------- |
+| `HOST`, `PORT`              | 127.0.0.1 / 4000              | HTTP 监听，也参与发给 Web 的 Origin   |
+| `DATABASE_URL`              | 必填                          | runtime_db 的 owner 连接              |
+| `WEB_BASE_URL`              | http://127.0.0.1:3001         | 可信 Web Origin         |
+| `MCP_URL`                   | http://127.0.0.1:3001/api/mcp | 单一 Web MCP 服务地址                 |
+| `OPENAI_BASE_URL`           | 必填 URL                      | OpenAI 兼容模型端点                   |
+| `OPENAI_API_KEY`            | 必填非空                      | 模型凭证，只在 Runtime 服务端使用     |
+| `ALLOWED_MODELS`            | 必填，逗号分隔                | 管理表单可选及新 Run 允许的 model ID |
+| `RUN_TIMEOUT_MS`            | 120000                        | 总 Run 中止定时器                     |
+| `TOOL_TIMEOUT_MS`           | 15000                         | MCP 调用超时                          |
+| `MAX_AGENT_STEPS`           | 8，范围 1–64                  | 转换为 recursionLimit                 |
+| `RUNTIME_DATABASE_TEST_URL` | 可选，仅测试文件读取          | 启用真实 PostgreSQL RLS 集成测试      |
+| `FAKE_OPENAI_PORT`          | 4010，仅假模型脚本读取        | 本地假模型端口                        |
 
 配置要求 ALLOWED_MODELS 原字符串非空，但拆分后不会额外检查数组非空；不要配置成只有逗号或空格。项目并未验证模型供应商确实支持 allowlist 中每个 ID，需通过实际请求确认。
 
@@ -544,101 +438,34 @@ corepack pnpm start
 
 ## 11. 协作开发与扩展入口
 
-### 11.1 按需求找到正确模块
+配置字段沿 Web 管理表单/DTO → Runtime 输入 Schema → 当前定义列与追加迁移 → loadAgentConfiguration → executeDeepAgent 修改，并验证同一个 Thread 的下一次 Run。
 
-| 需求 | Runtime 改动 | Web / 合同配合 |
-| --- | --- | --- |
-| Agent 新增配置项 | agents schema、草稿 SQL、新 migration、发布快照、加载类型、runner | 管理表单与 DTO；旧版本默认行为 |
-| 新增 Skill 元数据 | skills 输入、版本快照、Agent 复制逻辑 | 编辑/发布表单；不误把草稿直接用于 Run |
-| 接入新业务工具 | 通常不写工具实现；同步 Catalog，绑定并发布 | Web registry、登记和 MCP 实调 |
-| 新增模型参数 | config 或 AgentVersion、runner | 模型能力选择、发布校验；不增加 Run 级任意覆盖 |
-| 改 Run 事件或工具状态 | RunEvent、observer、app SSE 编码 | ChatClient 解析和状态展示、smoke 断言 |
-| 增加用户内容表/API | migration 的 user_id、RLS、相关外键、withUser | 用户入口与 DTO；跨用户猜 ID 测试 |
-| 增加持久记忆或文件能力 | 状态所有权、后端存储、授权、删除与恢复合同 | 上传/下载/恢复界面和权限；当前代码尚无完整实现 |
-| 多实例或后台任务 | 取消协调、状态收尾、重启恢复、事件交付 | 客户端断线语义与重连合同必须共同调整 |
+新增 Tool 在 Web Registry 编写输入 Schema 和执行实现，登记到 tool_definitions，再把 key 保存到 Agent；Runtime 不新增工具实现或目录同步逻辑。Schema 变更需确认数据库与当前实现 Hash 一致，调用参数按当前实现校验。
 
-### 11.2 新增 Agent 配置字段的完整路径
-
-不能只在管理表单和 createDeepAgent 参数中各加一行。需要沿以下路径保持一致：
-
-```text
-Web 表单与 DTO
-  → Runtime agentInputSchema
-  → AgentDefinition 草稿列
-  → publishAgent 校验和版本复制
-  → AgentVersion 列
-  → loadAgentVersion / AgentRuntimeConfig
-  → executeDeepAgent
-  → 旧 Thread 与新 Thread 行为验证
-```
-
-字段属于运行配置时，应冻结进 AgentVersion；属于实时启停治理时，应明确由当前定义读取，不混入不可变缓存。具体边界由该字段语义决定。
-
-### 11.3 跨仓库改动的评审要点
-
-- 路由方法、路径、大小写字段、响应包裹形式与消费者一致。刷新目录返回数组，普通列表通常返回 `{ items }`。
-- 普通用户内容查询使用 withUser，管理员角色不会自动获得他人内容。
-- 已发布配置保持不变，维护旁路不进入常规请求。
-- 改工具 Schema 时，同时考虑旧 AgentVersion 的 hash；新发布不迁移旧 Thread。
-- SSE 先发头后的错误仍按事件传递；新增事件要有前端消费或明确用途。
-- 新依赖或 SDK 升级重新核对默认工具、子代理和持久化行为。
-
-这是依据现有代码整理的协作检查点；当前没有自动共享合同包、OpenAPI 生成或仓库定义的分支/评审制度。
+新增用户内容表/API 必须带 user_id、RLS、本地外键和 withUser。SSE 改动同步 RunEvent、observer、Web 解析与测试。私网信任、请求范围、错误传播及文档应在两仓库保持一致。
 
 ## 12. 验证与运行维护
 
-**配置删除验证（2026-09-08）：** 本机 `runtime_db` 已通过标准迁移器应用 0006；类型检查、Lint、TypeScript 构建和 16 项测试通过（含原有 6 项 RLS 集成测试、新增 1 项配置删除集成测试）。真实 Web→BFF→Runtime HTTP 检查验证了草稿绑定冲突 409、Agent/Skill 删除 200、重复删除 404。测试临时记录均已清理；未执行真实模型调用或生产环境验收。
 
-`tests/admin-deletion.integration.test.ts` 使用显式 `RUNTIME_DATABASE_TEST_URL` 验证已发布配置删除、Skill 引用拦截、旧会话和版本保留、新 Run/新会话/重新编辑发布拒绝、重复删除和已删除 Skill 绑定拒绝。数据库需先完成 0006；测试创建独立记录，并仅在收尾按记录 ID 使用 maintenance 清理。Catalog 同步在该测试中使用替身，不代表模型或 MCP 实际调用验收。
+本机切换记录（2026-09-09）：Runtime 0007 与 Web 0003 已通过标准迁移器应用。Runtime 业务表全部清空；Web 2 条 Tool 与 1 个账号逐字段保持原值。迁移前两库备份已在隔离数据库完整恢复，全部表行数匹配。当前本地 Web 登录页及 Runtime readyz 为 200，保留工具通过真实 MCP smoke。
 
+最终检查：Runtime 29 项、Web 35 项测试全部通过且无跳过（包含真实 PostgreSQL 集成测试）；两端 typecheck、lint、Runtime build、Web webpack build 通过；完整 platform smoke 与 2 项 Chrome E2E 通过。完整模型流程使用本地假模型，未验证原配置的外部模型供应商或生产部署。
 
-**工具失败事件验证（2026-09-08）：** 类型检查、Lint 和 10 项测试通过，7 项数据库集成测试因未设置测试库变量跳过。新增 Run service 测试使用执行器和数据库替身，确认工具失败后立即发送 `tool.failed`、同名重试使用不同调用 ID、内部异常不进入工具 SSE，以及恢复后仍可发送 `run.completed`；未执行真实模型或 MCP 跨服务联调。
+测试必须区分替身单元测试与真实数据库/平台测试。当前实时改造的验证记录见 [Web 验证章节](../bioaz-agent-web/CODEBASE.md#111-验证层次)。
 
-### 12.1 测试对应哪些保证
+| 检查 | 保证与条件 |
+| --- | --- |
+| typecheck / lint / build | 类型、风格和 TypeScript 构建 |
+| runs/service.test.ts | 工具事件、恢复与审计；执行器及数据库替身 |
+| execution/deep-agent-runner.test.ts | MCP 错误归一、绑定失败强制终止；SDK 替身 |
+| admin-deletion.integration.test.ts | 保存即用、同 Thread 配置刷新、失效 Skill、失败 Run 持久化、事务回滚 |
+| rls.integration.test.ts | 跨用户隔离、越权写、Thread Agent 不可改绑、永久删除 |
+| live-migration.integration.test.ts | 完整旧结构升级、授权数据清空和新约束；专用 runtime_migration_test 库 |
+| smoke:mcp | 真实 SDK 的 key scope、执行、空范围和绑定错误传播 |
+| Web smoke:platform / test:e2e | 真实登录、BFF、会话、MCP、假模型与浏览器 |
 
-| 文件 / 命令 | 验证内容 | 条件 |
-| --- | --- | --- |
-| [src/shared/contracts.test.ts](./src/shared/contracts.test.ts) | Run body、额外覆盖字段拒绝、消息长度 | 无数据库 |
-| [src/modules/runs/service.test.ts](./src/modules/runs/service.test.ts) | 工具失败即时 SSE、同名调用 ID 隔离、恢复后 Run 完成、不泄露内部工具异常 | 执行器和数据库使用替身 |
-| [src/http/internal-network.test.ts](./src/http/internal-network.test.ts) | Tool scope 编码 | 无数据库；不是私网隔离验收 |
-| [tests/rls.integration.test.ts](./tests/rls.integration.test.ts) | 用户隔离、越权写、版本不可变、Thread 不换绑、永久删除和旧回收站结构移除 | 明确设置测试 DB URL，完成所有迁移；会写入并清理测试记录 |
-| `corepack pnpm smoke:mcp` | Web Catalog/MCP 的 Host/Origin、scope、真实时间工具、Schema mismatch | Web 和其数据库已准备；不需模型或 Runtime HTTP 监听，但 config 必填项仍需存在 |
-| Web 的 `corepack pnpm smoke:platform` | 从登录到发布、对话、模型→MCP、隔离、取消、开关 | 两服务、数据库、假模型；会改测试环境数据 |
-| Web 的 `corepack pnpm test:e2e` | 浏览器发布与双用户流程 | Chrome、服务和测试凭证 |
+普通集成测试需要 RUNTIME_DATABASE_TEST_URL；迁移测试需要 RUNTIME_MIGRATION_TEST_URL，且数据库名必须是 runtime_migration_test。未配置时跳过，不得报告为通过。迁移测试会重建专用库 public schema，禁止使用业务库。
 
-开启 RLS 测试时，先让测试库应用全部 migration，并显式设置变量：
+常见错误：AGENT_DISABLED 检查当前定义状态；AGENT_SKILL_BINDING_INVALID 检查本地 Skill 绑定；AGENT_TOOL_BINDING_INVALID 检查 Web 登记与 Registry；MODEL_NOT_ALLOWED 检查当前模型白名单；RUN_ALREADY_EXISTS 检查幂等键和活动 Run；Migration drift 检查已执行迁移是否被修改。
 
-```bash
-RUNTIME_DATABASE_TEST_URL='postgresql://<runtime-owner>:<password>@<host>:<port>/<test-db>' \
-corepack pnpm test
-```
-
-测试清理使用 maintenance，并非普通 API 的权限路径。不设置该变量时，6 项数据库测试会 skip，不能将 `pnpm test` 的退出码 0 当成数据库隔离已验证。
-
-**本次核验结果（2026-09-07）：** `corepack pnpm typecheck`、`corepack pnpm lint`、`corepack pnpm build` 通过；`corepack pnpm test` 的 2 个单元测试文件、9 项测试通过，6 项 PostgreSQL 集成测试因未设置测试库变量跳过。模块路径、脚本引用和文档链接已静态核对；未执行数据库迁移、跨服务 smoke、浏览器验收或真实模型调用。
-
-### 12.2 错误定位表
-
-| 错误或现象 | 首查位置 | 解释 |
-| --- | --- | --- |
-| `INTERNAL_NETWORK_DENIED` | `http/internal-network.ts` 与 Web 地址配置 | Web Origin 不匹配；这不证明部署网络已经隔离 |
-| `INVALID_INTERNAL_IDENTITY` | Web 身份头生成与 Runtime Zod schema | ID、角色、sessionVersion 格式问题 |
-| `ADMIN_REQUIRED` | adminOnly / Web 会话角色 | 登录不等于管理权限 |
-| `NOT_FOUND` | `modules/threads` / withUser | 不存在或当前用户不可见 |
-| `TOOL_CATALOG_UNAVAILABLE` | `modules/tools`、Web Catalog | Web 不可达、目录失配或超时 |
-| `TOOL_UNKNOWN_OR_DISABLED` | 发布查询与投影 | 草稿绑定工具不在可用目录 |
-| `TOOL_SCHEMA_MISMATCH` | Web MCP 实现与版本 hash | 冻结 Schema 与现部署不一致 |
-| `MCP_TOOL_SET_MISMATCH` | runner 的发现集合比较 | Tool 被停用、未登记或名称不一致 |
-| `RUN_ALREADY_EXISTS` | runs 插入和唯一索引 | 重复键或已有活动 Run |
-| `RUN_NOT_ACTIVE_IN_THIS_PROCESS` | activeRuns 与数据库状态 | 取消路由到另一进程，或重启后遗留状态 |
-| `EMPTY_AGENT_RESPONSE` | runner 最终 AI 消息提取 | SDK 返回结果无有效文本 |
-| 页面刷新丢失片段 | runs 最终保存逻辑 | 部分 token 没有逐段落库 |
-| `Migration drift` | scripts/migrate.ts 和账本 | 已执行文件 checksum 与当前文件不同 |
-
-### 12.3 运维时不能假设已具备的能力
-
-数据库保存了 Run 和工具审计，但没有运维查询 UI、自动告警、Run 超时回收扫描、分布式取消、跨 Run checkpoint 恢复或生产回滚脚本。服务运行日志目前以 console 为主，没有统一 request ID 中间件或结构化日志平台集成。
-
-只读排障可以沿 User ID → Thread ID → Run ID → tool_call_audits 追踪；使用用户内容查询时保持用户上下文。需要维护标志或更改状态的修复，应作为独立维护操作处理，不能直接复用普通请求入口绕过版本与隔离约束。
-
-上线前需要真实部署证据来确认内部端点不可被公网直连、SSE 代理没有缓冲、模型和 MCP 可达、迁移账本匹配以及进程中断时的处理流程。本指南只陈述当前代码能力，不替代这些环境验收。
+当前没有队列、多实例取消协调、进程崩溃自动收尾、Run/审计查询 API、SSE 重放或完整历史配置还原。readyz 只检查数据库连接，不能替代平台 smoke。

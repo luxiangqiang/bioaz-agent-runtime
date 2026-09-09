@@ -8,7 +8,7 @@ describe("runRequestSchema", () => {
     expect(runRequestSchema.parse(valid)).toEqual(valid);
   });
 
-  it.each(["model", "systemPrompt", "skills", "tools", "agentVersionId", "user_id"])(
+  it.each(["model", "systemPrompt", "skills", "tools", "agentId", "agentVersionId", "toolKeys", "user_id"])(
     "rejects request-level configuration override: %s",
     (field) => expect(() => runRequestSchema.parse({ ...valid, [field]: "forbidden" })).toThrow(),
   );

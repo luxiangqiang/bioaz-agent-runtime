@@ -10,29 +10,22 @@ suite("runtime RLS isolation", () => {
   const userA = randomUUID();
   const userB = randomUUID();
   let agentId: string;
-  let versionId: string;
   let threadA: string;
   let threadB: string;
 
   beforeAll(async () => {
     const agent = await database.query<{ id: string }>(
-      `INSERT INTO agent_definitions(name, description, draft_system_prompt, draft_model_id)
+      `INSERT INTO agent_definitions(name, description, system_prompt, model_id)
        VALUES ($1, '', 'test', 'test-model') RETURNING id`, [`rls-test-${randomUUID()}`],
     );
     agentId = agent.rows[0].id;
-    const version = await database.query<{ id: string }>(
-      `INSERT INTO agent_versions(agent_id, version, name, description, system_prompt, model_id)
-       VALUES ($1, 1, 'RLS test', '', 'test', 'test-model') RETURNING id`, [agentId],
-    );
-    versionId = version.rows[0].id;
-    await database.query("UPDATE agent_definitions SET latest_published_version_id = $2 WHERE id = $1", [agentId, versionId]);
     threadA = (await asUser(userA, (client) => client.query<{ id: string }>(
-      "INSERT INTO threads(user_id, agent_id, agent_version_id) VALUES ($1,$2,$3) RETURNING id",
-      [userA, agentId, versionId],
+      "INSERT INTO threads(user_id, agent_id) VALUES ($1,$2) RETURNING id",
+      [userA, agentId],
     ), true)).rows[0].id;
     threadB = (await asUser(userB, (client) => client.query<{ id: string }>(
-      "INSERT INTO threads(user_id, agent_id, agent_version_id) VALUES ($1,$2,$3) RETURNING id",
-      [userB, agentId, versionId],
+      "INSERT INTO threads(user_id, agent_id) VALUES ($1,$2) RETURNING id",
+      [userB, agentId],
     ), true)).rows[0].id;
   });
 
@@ -42,8 +35,6 @@ suite("runtime RLS isolation", () => {
       await client.query("BEGIN");
       await client.query("SELECT set_config('app.maintenance', 'on', true)");
       if (agentId) await client.query("DELETE FROM threads WHERE agent_id = $1", [agentId]);
-      if (agentId) await client.query("UPDATE agent_definitions SET latest_published_version_id = NULL WHERE id = $1", [agentId]);
-      if (versionId) await client.query("DELETE FROM agent_versions WHERE id = $1", [versionId]);
       if (agentId) await client.query("DELETE FROM agent_definitions WHERE id = $1", [agentId]);
       await client.query("COMMIT");
     } catch (error) {
@@ -55,6 +46,7 @@ suite("runtime RLS isolation", () => {
     }
   });
 
+  /** 每个检查使用用户上下文事务，默认回滚，避免隔离测试污染其他用例。 */
   async function asUser<T>(userId: string, fn: (client: pg.PoolClient) => Promise<T>, commit = false) {
     const client = await database.connect();
     try {
@@ -83,22 +75,17 @@ suite("runtime RLS isolation", () => {
     ))).rejects.toMatchObject({ code: "42501" });
   });
 
-  it("blocks normal application mutation of published AgentVersion rows", async () => {
-    await expect(database.query("UPDATE agent_versions SET name = 'tampered' WHERE id = $1", [versionId]))
-      .rejects.toMatchObject({ code: "55000" });
-  });
-
   it("prevents application code from repinning an existing Thread", async () => {
     await expect(asUser(userA, (client) => client.query(
-      "UPDATE threads SET agent_version_id = $2 WHERE id = $1",
+      "UPDATE threads SET agent_id = $2 WHERE id = $1",
       [threadA, randomUUID()],
     ))).rejects.toMatchObject({ code: "55000" });
   });
 
   it("lets a user permanently delete only their own Thread", async () => {
     const disposable = await asUser(userA, (client) => client.query<{ id: string }>(
-      "INSERT INTO threads(user_id, agent_id, agent_version_id) VALUES ($1,$2,$3) RETURNING id",
-      [userA, agentId, versionId],
+      "INSERT INTO threads(user_id, agent_id) VALUES ($1,$2) RETURNING id",
+      [userA, agentId],
     ), true);
     const guessed = await asUser(userA, (client) => client.query("DELETE FROM threads WHERE id = $1", [threadB]), true);
     expect(guessed.rowCount).toBe(0);

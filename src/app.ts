@@ -2,11 +2,10 @@ import express from "express";
 import helmet from "helmet";
 import { config } from "./config/index.js";
 import { adminOnly, internalIdentityMiddleware } from "./http/internal-network.js";
-import { deleteAgent, createAgent, listAdminAgents, listPublishedAgents, publishAgent, updateAgent } from "./modules/agents/service.js";
+import { deleteAgent, createAgent, listAdminAgents, listAvailableAgents, updateAgent } from "./modules/agents/service.js";
 import { cancelRun, runThread, type RunEvent } from "./modules/runs/service.js";
-import { deleteSkill, createSkill, listSkills, publishSkill, updateSkill } from "./modules/skills/service.js";
+import { deleteSkill, createSkill, listSkills, updateSkill } from "./modules/skills/service.js";
 import { createThread, deleteThread, getThread, listThreads } from "./modules/threads/service.js";
-import { listToolCatalog, refreshToolCatalog } from "./modules/tools/catalog-service.js";
 import { runRequestSchema } from "./shared/contracts.js";
 import { errorMiddleware } from "./shared/errors.js";
 
@@ -37,12 +36,12 @@ export function createApp(): express.Express {
   // 所有 /v1 接口都只接受 Web 私网转发的用户身份头，并把身份写入 req.identity。
   app.use("/v1", internalIdentityMiddleware);
 
-  // 返回当前已发布且启用的 Agent，供普通用户创建会话时选择。
+  // 返回当前启用且未删除的 Agent，供普通用户创建会话时选择。
   app.get("/v1/agents", async (_req, res, next) => {
-    try { res.json({ items: await listPublishedAgents() }); } catch (error) { next(error); }
+    try { res.json({ items: await listAvailableAgents() }); } catch (error) { next(error); }
   });
 
-  // 为当前用户创建会话，并固定该 Agent 此刻最新的已发布版本。
+  // 为当前用户创建会话，并固定该 Agent 身份，每次 Run 读取当前配置。
   app.post("/v1/threads", async (req, res, next) => {
     try { res.status(201).json(await createThread(req.identity!.userId, req.body)); } catch (error) { next(error); }
   });
@@ -95,64 +94,44 @@ export function createApp(): express.Express {
   // 以下 /v1/admin 接口在私网身份校验之外，还要求当前用户角色为 admin。
   app.use("/v1/admin", adminOnly);
 
-  // 返回全部 Agent 定义及其草稿配置、绑定关系和最新发布版本信息。
+  // 返回全部 Agent 定义及其当前配置和绑定关系。
   app.get("/v1/admin/agents", async (_req, res, next) => {
     try { res.json({ items: await listAdminAgents() }); } catch (error) { next(error); }
   });
 
-  // 创建一个可继续编辑的 Agent 草稿，并保存初始 Skill、Tool 绑定。
+  // 创建一个保存后实时生效的 Agent，并保存初始 Skill、Tool 绑定。
   app.post("/v1/admin/agents", async (req, res, next) => {
     try { res.status(201).json(await createAgent(req.body)); } catch (error) { next(error); }
   });
 
-  // 完整更新 Agent 草稿及其 Skill、Tool 绑定，不修改已经发布的历史版本。
+  // 同一事务更新 Agent 当前配置和绑定，下一次 Run 生效。
   app.put("/v1/admin/agents/:id", async (req, res, next) => {
     try { res.json(await updateAgent(req.params.id, req.body)); } catch (error) { next(error); }
   });
 
-  // 删除 Agent 入口，保留历史版本与会话；权限由 adminOnly 统一检查。
+  // 删除 Agent 入口，保留会话和关系；权限由 adminOnly 统一检查。
   app.delete("/v1/admin/agents/:id", async (req, res, next) => {
     try { res.json(await deleteAgent(req.params.id)); } catch (error) { next(error); }
   });
 
-  // 将 Agent 当前草稿及其已发布 Skill、可用 Tool 快照成新的不可变版本。
-  app.post("/v1/admin/agents/:id/publish", async (req, res, next) => {
-    try { res.status(201).json(await publishAgent(req.params.id)); } catch (error) { next(error); }
-  });
-
-  // 返回全部 Skill 定义、草稿内容和最新发布版本信息。
+  // 返回全部 Skill 定义及当前内容。
   app.get("/v1/admin/skills", async (_req, res, next) => {
     try { res.json({ items: await listSkills() }); } catch (error) { next(error); }
   });
 
-  // 创建一个可继续编辑的文本 Skill 草稿。
+  // 创建一个可继续编辑的文本 Skill。
   app.post("/v1/admin/skills", async (req, res, next) => {
     try { res.status(201).json(await createSkill(req.body)); } catch (error) { next(error); }
   });
 
-  // 完整更新 Skill 草稿，不修改已经发布的历史版本。
+  // 更新 Skill 当前内容，下一次 Run 生效。
   app.put("/v1/admin/skills/:id", async (req, res, next) => {
     try { res.json(await updateSkill(req.params.id, req.body)); } catch (error) { next(error); }
   });
 
-  // 删除未被草稿绑定的 Skill；被引用时返回 409，提醒管理员先解除绑定。
+  // 软删除 Skill 并保留绑定，下次运行明确失败。
   app.delete("/v1/admin/skills/:id", async (req, res, next) => {
     try { res.json(await deleteSkill(req.params.id)); } catch (error) { next(error); }
-  });
-
-  // 将 Skill 当前草稿发布成新的不可变 SkillVersion，供 Agent 发布时引用。
-  app.post("/v1/admin/skills/:id/publish", async (req, res, next) => {
-    try { res.status(201).json(await publishSkill(req.params.id)); } catch (error) { next(error); }
-  });
-
-  // 读取 Runtime 数据库中的 Tool Catalog 本地投影，不访问远端 Web。
-  app.get("/v1/admin/tool-catalog", async (_req, res, next) => {
-    try { res.json({ items: await listToolCatalog() }); } catch (error) { next(error); }
-  });
-
-  // 立即从 Web 拉取最新 Tool Catalog，校验后覆盖更新 Runtime 本地投影。
-  app.post("/v1/admin/tool-catalog/refresh", async (_req, res, next) => {
-    try { res.json(await refreshToolCatalog()); } catch (error) { next(error); }
   });
 
   // 统一把路由和 Service 抛出的异常转换成稳定的 JSON 错误响应。

@@ -1,69 +1,124 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it, vi } from "vitest";
+import type { AgentRuntimeConfig } from "../src/modules/agents/service.js";
 
-// 显式测试连接才访问数据库；所有写入都带独立 ID，清理仅针对本测试创建的记录。
+const mocks = vi.hoisted(() => ({ execute: vi.fn() }));
 vi.mock("../src/config/index.js", () => ({ config: () => ({
   DATABASE_URL: process.env.RUNTIME_DATABASE_TEST_URL ?? "postgres://unused:unused@localhost/unused",
-  allowedModels: ["test-model"],
+  allowedModels: ["test-model"], RUN_TIMEOUT_MS: 10_000,
 }) }));
-vi.mock("../src/modules/tools/catalog-service.js", () => ({ refreshToolCatalog: vi.fn() }));
-import { query, runtimePool, transaction } from "../src/database/index.js";
-import { createAgent, deleteAgent, listAdminAgents, listPublishedAgents, publishAgent, updateAgent, assertAgentRunnable, loadAgentVersion } from "../src/modules/agents/service.js";
-import { createSkill, deleteSkill, listSkills, publishSkill, updateSkill } from "../src/modules/skills/service.js";
+vi.mock("../src/modules/execution/deep-agent-runner.js", () => ({ executeDeepAgent: mocks.execute }));
+import { query, runtimePool, transaction, withUser } from "../src/database/index.js";
+import { createAgent, deleteAgent, listAvailableAgents, updateAgent, loadAgentConfiguration } from "../src/modules/agents/service.js";
+import { createSkill, deleteSkill, updateSkill } from "../src/modules/skills/service.js";
 import { createThread, getThread } from "../src/modules/threads/service.js";
+import { runThread, type RunEvent } from "../src/modules/runs/service.js";
 
 const suite = process.env.RUNTIME_DATABASE_TEST_URL ? describe : describe.skip;
-suite("管理配置删除的真实数据库边界", () => {
-  let agentId: string | undefined;
-  let skillId: string | undefined;
+suite("实时配置与删除的真实数据库边界", () => {
+  const agents: string[] = [];
+  const skills: string[] = [];
   const userId = randomUUID();
-  const agentInput = { name: `delete-test-${randomUUID()}`, systemPrompt: "test", modelId: "test-model" };
-  const skillInput = { name: `delete-test-${randomUUID()}`, content: "preserved skill content" };
+  const input = { name: "live test", systemPrompt: "old prompt", modelId: "test-model" };
+
+  /** 创建独立配置，清理仅操作本测试记录。 */
+  async function fixture() {
+    const skill = await createSkill({ name: randomUUID(), content: "old skill" }); skills.push(skill.id);
+    const agent = await createAgent({ ...input, skillIds: [skill.id] }); agents.push(agent.id);
+    const thread = await createThread(userId, { agentId: agent.id });
+    return { skill, agent, thread };
+  }
+
+  /** 收集真实 Run 服务的事件，模型执行使用替身观察配置。 */
+  async function run(threadId: string, messageId = randomUUID()) {
+    const events: RunEvent[] = [];
+    await runThread(userId, threadId, { message: "test", client_message_id: messageId }, (event) => { events.push(event); });
+    return events;
+  }
 
   afterAll(async () => {
     await transaction(async (client) => {
       await client.query("SELECT set_config('app.maintenance', 'on', true)");
-      if (agentId) {
-        await client.query("DELETE FROM threads WHERE agent_id = $1", [agentId]);
-        await client.query("UPDATE agent_definitions SET latest_published_version_id = NULL WHERE id = $1", [agentId]);
-        await client.query("DELETE FROM agent_versions WHERE agent_id = $1", [agentId]);
-        await client.query("DELETE FROM agent_definitions WHERE id = $1", [agentId]);
-      }
-      if (skillId) {
-        await client.query("UPDATE skill_definitions SET latest_published_version_id = NULL WHERE id = $1", [skillId]);
-        await client.query("DELETE FROM skill_versions WHERE skill_id = $1", [skillId]);
-        await client.query("DELETE FROM skill_definitions WHERE id = $1", [skillId]);
-      }
+      await client.query("DELETE FROM threads WHERE agent_id = ANY($1::uuid[])", [agents]);
+      await client.query("DELETE FROM agent_definitions WHERE id = ANY($1::uuid[])", [agents]);
+      await client.query("DELETE FROM skill_definitions WHERE id = ANY($1::uuid[])", [skills]);
     });
     await runtimePool.end();
   });
 
-  it("删除已发布 Agent/Skill 后保留版本与会话，阻止重新发布、重新绑定及新运行", async () => {
-    const skill = await createSkill(skillInput); skillId = skill.id;
-    await publishSkill(skill.id);
-    const agent = await createAgent({ ...agentInput, skillIds: [skill.id] }); agentId = agent.id;
-    const version = await publishAgent(agent.id);
-    const thread = await createThread(userId, { agentId: agent.id });
-    await expect(deleteSkill(skill.id)).rejects.toMatchObject({ status: 409, code: "SKILL_IN_USE" });
-    expect((await listSkills()).some((item) => item.id === skill.id)).toBe(true);
+  it("保存即可创建会话，同一 Thread 下一次 Run 获取最新字段、Skill 内容和全部关系", async () => {
+    const { agent, skill, thread } = await fixture();
+    expect((await listAvailableAgents()).some((item) => item.id === agent.id)).toBe(true);
+    const seen: AgentRuntimeConfig[] = [];
+    mocks.execute.mockImplementation(async ({ agent: config }: { agent: AgentRuntimeConfig }) => { seen.push(config); return "ok"; });
+    expect((await run(thread.id)).at(-1)?.type).toBe("run.completed");
+    await updateSkill(skill.id, { ...skill, content: "new skill" });
+    await updateAgent(agent.id, { ...agent, systemPrompt: "new prompt", toolKeys: ["arbitrary-tool"] });
+    await run(thread.id);
+    expect(seen[0].systemPrompt).toBe("old prompt");
+    expect(seen[0].skills[0].content).toBe("old skill");
+    expect(seen[1]).toMatchObject({ systemPrompt: "new prompt", toolKeys: ["arbitrary-tool"] });
+    expect(seen[1].skills[0].content).toBe("new skill");
+    await updateAgent(agent.id, { ...agent, skillIds: [], toolKeys: [] });
+    await run(thread.id);
+    expect(seen[2]).toMatchObject({ skills: [], toolKeys: [] });
+  });
 
-    expect(await deleteAgent(agent.id)).toEqual({ id: agent.id });
-    expect((await listAdminAgents()).some((item) => item.id === agent.id)).toBe(false);
-    expect((await listPublishedAgents()).some((item) => item.id === agent.id)).toBe(false);
-    await expect(assertAgentRunnable(agent.id, version.id)).rejects.toMatchObject({ code: "AGENT_DISABLED" });
-    await expect(createThread(userId, { agentId: agent.id })).rejects.toMatchObject({ code: "AGENT_NOT_AVAILABLE" });
-    await expect(updateAgent(agent.id, agentInput)).rejects.toMatchObject({ status: 404 });
-    await expect(publishAgent(agent.id)).rejects.toMatchObject({ status: 404 });
+  it.each(["disable", "delete"])("Skill %s 后保留关系，下一次 Run 持久化失败并允许管理员继续保存绑定", async (action) => {
+    const { agent, skill, thread } = await fixture();
+    if (action === "delete") await deleteSkill(skill.id);
+    else await updateSkill(skill.id, { ...skill, enabled: false });
+    await expect(updateAgent(agent.id, { ...agent, name: "renamed" })).resolves.toMatchObject({ skillIds: [skill.id] });
+    const events = await run(thread.id);
+    expect(events.at(-1)).toMatchObject({ type: "run.failed", error: "AGENT_SKILL_BINDING_INVALID" });
+    const rows = await withUser(userId, (client) => client.query("SELECT status, error_code FROM runs WHERE thread_id = $1", [thread.id]));
+    expect(rows.rows).toEqual([{ status: "failed", error_code: "AGENT_SKILL_BINDING_INVALID" }]);
+    expect((await getThread(userId, thread.id)).messages).toHaveLength(1);
+    await updateAgent(agent.id, { ...agent, skillIds: [] });
+    mocks.execute.mockResolvedValue("fixed");
+    expect((await run(thread.id)).at(-1)?.type).toBe("run.completed");
+  });
+
+  it("伪造 Skill UUID 被本地外键拒绝，字段与关系整体回滚", async () => {
+    const { agent } = await fixture();
+    await expect(updateAgent(agent.id, { ...agent, name: "must rollback", skillIds: [randomUUID()] })).rejects.toMatchObject({ code: "23503" });
+    expect(await loadAgentConfiguration(agent.id)).toMatchObject({ name: input.name });
+  });
+
+  it("删除 Agent 后会话和消息可读，禁止新 Run 和改绑", async () => {
+    const { agent, thread } = await fixture();
+    await deleteAgent(agent.id);
     expect((await getThread(userId, thread.id)).id).toBe(thread.id);
+    expect((await run(thread.id)).at(-1)).toMatchObject({ error: "AGENT_DISABLED" });
+    await expect(createThread(userId, { agentId: agent.id })).rejects.toMatchObject({ code: "AGENT_NOT_AVAILABLE" });
+  });
 
-    expect(await deleteSkill(skill.id)).toEqual({ id: skill.id });
-    expect((await listSkills()).some((item) => item.id === skill.id)).toBe(false);
-    await expect(updateSkill(skill.id, skillInput)).rejects.toMatchObject({ status: 404 });
-    await expect(publishSkill(skill.id)).rejects.toMatchObject({ status: 404 });
-    await expect(createAgent({ ...agentInput, skillIds: [skill.id] })).rejects.toMatchObject({ code: "SKILL_NOT_AVAILABLE" });
-    expect((await loadAgentVersion(version.id)).skills[0].content).toBe(skillInput.content);
-    expect((await query("SELECT id FROM skill_versions WHERE skill_id = $1", [skill.id])).rowCount).toBe(1);
-    await expect(deleteAgent(agent.id)).rejects.toMatchObject({ status: 404 });
-    await expect(deleteSkill(skill.id)).rejects.toMatchObject({ status: 404 });
+  it("失败 Run 保持消息幂等，未知 Tool 保存成功后可记录运行失败", async () => {
+    const { agent, thread } = await fixture();
+    await updateAgent(agent.id, { ...agent, toolKeys: ["not-registered"] });
+    mocks.execute.mockRejectedValue(new Error("AGENT_TOOL_BINDING_INVALID"));
+    const messageId = randomUUID();
+    expect((await run(thread.id, messageId)).at(-1)).toMatchObject({ error: "AGENT_TOOL_BINDING_INVALID" });
+    await expect(run(thread.id, messageId)).rejects.toMatchObject({ code: "RUN_ALREADY_EXISTS" });
+  });
+
+  it("未提交的字段和关系不泄露给配置快照，提交后整体可见", async () => {
+    const { agent } = await fixture();
+    const writer = await runtimePool.connect();
+    try {
+      await writer.query("BEGIN");
+      await writer.query("UPDATE agent_definitions SET system_prompt = 'committed' WHERE id = $1", [agent.id]);
+      await writer.query("DELETE FROM agent_skills WHERE agent_id = $1", [agent.id]);
+      expect(await loadAgentConfiguration(agent.id)).toMatchObject({ systemPrompt: "old prompt", skills: [{ content: "old skill" }] });
+      await writer.query("COMMIT");
+      expect(await loadAgentConfiguration(agent.id)).toMatchObject({ systemPrompt: "committed", skills: [] });
+    } finally { await writer.query("ROLLBACK"); writer.release(); }
+  });
+
+  it("保存不执行模型业务校验，Run 启动时明确拒绝不可用模型", async () => {
+    const { agent } = await fixture();
+    await updateAgent(agent.id, { ...agent, modelId: "not-allowed" });
+    await expect(loadAgentConfiguration(agent.id)).rejects.toMatchObject({ code: "MODEL_NOT_ALLOWED" });
+    expect((await query("SELECT model_id FROM agent_definitions WHERE id = $1", [agent.id])).rows[0].model_id).toBe("not-allowed");
   });
 });
