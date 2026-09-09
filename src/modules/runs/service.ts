@@ -12,11 +12,15 @@ export type RunEvent =
   | { type: "message.delta"; delta: string }
   | { type: "tool.started"; toolCallId: string; tool: string }
   | { type: "tool.completed"; toolCallId: string; tool: string }
+  | { type: "tool.failed"; toolCallId: string; tool: string }
   | { type: "run.completed"; runId: string }
   | { type: "run.failed"; runId: string; error: string }
   | { type: "run.cancelled"; runId: string };
 
-const activeRuns = new Map<string, { userId: string; controller: AbortController }>();
+const activeRuns = new Map<
+  string,
+  { userId: string; controller: AbortController }
+>();
 
 function jsonValue(value: unknown): unknown {
   try {
@@ -52,7 +56,13 @@ export async function runThread(
       await client.query(
         `INSERT INTO runs(id, user_id, thread_id, agent_version_id, client_message_id, status, started_at)
          VALUES ($1, $2, $3, $4, $5, 'running', now())`,
-        [runId, userId, threadId, thread.agent_version_id, parsed.client_message_id],
+        [
+          runId,
+          userId,
+          threadId,
+          thread.agent_version_id,
+          parsed.client_message_id,
+        ],
       );
       await client.query(
         `INSERT INTO messages(user_id, thread_id, run_id, role, content)
@@ -67,7 +77,12 @@ export async function runThread(
       );
     });
   } catch (error) {
-    if (typeof error === "object" && error && "code" in error && error.code === "23505") {
+    if (
+      typeof error === "object" &&
+      error &&
+      "code" in error &&
+      error.code === "23505"
+    ) {
       throw new AppError(409, "RUN_ALREADY_EXISTS");
     }
     throw error;
@@ -77,7 +92,10 @@ export async function runThread(
   activeRuns.set(runId, { userId, controller });
   const onDisconnect = () => controller.abort(new Error("CLIENT_DISCONNECTED"));
   connectionSignal?.addEventListener("abort", onDisconnect, { once: true });
-  const timeout = setTimeout(() => controller.abort(new Error("RUN_TIMEOUT")), config().RUN_TIMEOUT_MS);
+  const timeout = setTimeout(
+    () => controller.abort(new Error("RUN_TIMEOUT")),
+    config().RUN_TIMEOUT_MS,
+  );
 
   await emit({ type: "run.started", runId });
   const toolAudits = new Map<string, { auditId: string; tool: string }>();
@@ -94,29 +112,63 @@ export async function runThread(
         onToolStart: async (callId, name, args) => {
           const auditId = randomUUID();
           toolAudits.set(callId, { auditId, tool: name });
-          await withUser(userId, (client) => client.query(
-            `INSERT INTO tool_call_audits(id, user_id, thread_id, run_id, tool_key, status, arguments)
+          await withUser(userId, (client) =>
+            client
+              .query(
+                `INSERT INTO tool_call_audits(id, user_id, thread_id, run_id, tool_key, status, arguments)
              VALUES ($1, $2, $3, $4, $5, 'running', $6::jsonb)`,
-            [auditId, userId, threadId, runId, name, JSON.stringify(jsonValue(args))],
-          ).then(() => undefined));
+                [
+                  auditId,
+                  userId,
+                  threadId,
+                  runId,
+                  name,
+                  JSON.stringify(jsonValue(args)),
+                ],
+              )
+              .then(() => undefined),
+          );
           await emit({ type: "tool.started", toolCallId: auditId, tool: name });
         },
         onToolEnd: async (callId, output) => {
           const audit = toolAudits.get(callId);
           if (!audit) return;
-          await withUser(userId, (client) => client.query(
-            `UPDATE tool_call_audits SET status = 'completed', result = $2::jsonb, finished_at = now() WHERE id = $1`,
-            [audit.auditId, JSON.stringify(jsonValue(output))],
-          ).then(() => undefined));
-          await emit({ type: "tool.completed", toolCallId: audit.auditId, tool: audit.tool });
+          await withUser(userId, (client) =>
+            client
+              .query(
+                `UPDATE tool_call_audits SET status = 'completed', result = $2::jsonb, finished_at = now() WHERE id = $1`,
+                [audit.auditId, JSON.stringify(jsonValue(output))],
+              )
+              .then(() => undefined),
+          );
+          await emit({
+            type: "tool.completed",
+            toolCallId: audit.auditId,
+            tool: audit.tool,
+          });
         },
         onToolError: async (callId, error) => {
           const audit = toolAudits.get(callId);
           if (!audit) return;
-          await withUser(userId, (client) => client.query(
-            `UPDATE tool_call_audits SET status = 'failed', error_code = $2, finished_at = now() WHERE id = $1`,
-            [audit.auditId, error instanceof Error ? error.message.slice(0, 200) : "TOOL_FAILED"],
-          ).then(() => undefined));
+          await withUser(userId, (client) =>
+            client
+              .query(
+                `UPDATE tool_call_audits SET status = 'failed', error_code = $2, finished_at = now() WHERE id = $1`,
+                [
+                  audit.auditId,
+                  error instanceof Error
+                    ? error.message.slice(0, 200)
+                    : "TOOL_FAILED",
+                ],
+              )
+              .then(() => undefined),
+          );
+          // 工具失败可能被 Agent 恢复处理，必须单独通知页面；内部错误仅保留在审计中。
+          await emit({
+            type: "tool.failed",
+            toolCallId: audit.auditId,
+            tool: audit.tool,
+          });
         },
       },
     });
@@ -126,16 +178,26 @@ export async function runThread(
          VALUES ($1, $2, $3, 'assistant', jsonb_build_object('text', $4::text))`,
         [userId, threadId, runId, answer],
       );
-      await client.query("UPDATE runs SET status = 'completed', finished_at = now() WHERE id = $1", [runId]);
-      await client.query("UPDATE threads SET updated_at = now() WHERE id = $1", [threadId]);
+      await client.query(
+        "UPDATE runs SET status = 'completed', finished_at = now() WHERE id = $1",
+        [runId],
+      );
+      await client.query(
+        "UPDATE threads SET updated_at = now() WHERE id = $1",
+        [threadId],
+      );
     });
     await emit({ type: "run.completed", runId });
   } catch (error) {
     const cancelled = controller.signal.aborted;
     const status = cancelled ? "cancelled" : "failed";
     const code = cancelled
-      ? (controller.signal.reason instanceof Error ? controller.signal.reason.message : "RUN_CANCELLED")
-      : (error instanceof Error ? error.message.slice(0, 200) : "RUN_FAILED");
+      ? controller.signal.reason instanceof Error
+        ? controller.signal.reason.message
+        : "RUN_CANCELLED"
+      : error instanceof Error
+        ? error.message.slice(0, 200)
+        : "RUN_FAILED";
     await withUser(userId, async (client) => {
       await client.query(
         "UPDATE runs SET status = $2, error_code = $3, finished_at = now() WHERE id = $1",
@@ -163,9 +225,13 @@ export async function cancelRun(userId: string, runId: string) {
     return { id: runId, status: "cancelling" };
   }
   return withUser(userId, async (client) => {
-    const result = await client.query<{ status: string }>("SELECT status FROM runs WHERE id = $1", [runId]);
+    const result = await client.query<{ status: string }>(
+      "SELECT status FROM runs WHERE id = $1",
+      [runId],
+    );
     if (!result.rowCount) notFound();
-    if (["completed", "failed", "cancelled"].includes(result.rows[0].status)) return { id: runId, status: result.rows[0].status };
+    if (["completed", "failed", "cancelled"].includes(result.rows[0].status))
+      return { id: runId, status: result.rows[0].status };
     throw new AppError(409, "RUN_NOT_ACTIVE_IN_THIS_PROCESS");
   });
 }

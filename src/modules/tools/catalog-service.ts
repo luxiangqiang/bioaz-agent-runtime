@@ -21,14 +21,22 @@ export type CatalogItem = z.infer<typeof catalogItemSchema>;
 export async function refreshToolCatalog(): Promise<CatalogItem[]> {
   let response: globalThis.Response;
   try {
-    response = await fetch(`${config().WEB_BASE_URL}/api/internal/tools/catalog`, {
-      headers: internalRuntimeHeaders(),
-      signal: AbortSignal.timeout(10_000),
-    });
+    response = await fetch(
+      `${config().WEB_BASE_URL}/api/internal/tools/catalog`,
+      {
+        headers: internalRuntimeHeaders(),
+        signal: AbortSignal.timeout(10_000),
+      },
+    );
   } catch (error) {
     throw new AppError(503, "TOOL_CATALOG_UNAVAILABLE", String(error));
   }
-  if (!response.ok) throw new AppError(503, "TOOL_CATALOG_UNAVAILABLE", `Catalog returned ${response.status}`);
+  if (!response.ok)
+    throw new AppError(
+      503,
+      "TOOL_CATALOG_UNAVAILABLE",
+      `Catalog returned ${response.status}`,
+    );
   const catalog = catalogSchema.parse(await response.json());
 
   await transaction(async (client) => {
@@ -45,14 +53,27 @@ export async function refreshToolCatalog(): Promise<CatalogItem[]> {
            enabled = EXCLUDED.enabled,
            catalog_revision = EXCLUDED.catalog_revision,
            synced_at = now()`,
-        [tool.key, tool.displayName, tool.description, JSON.stringify(tool.inputSchema), tool.schemaHash, tool.enabled, tool.catalogRevision],
+        [
+          tool.key,
+          tool.displayName,
+          tool.description,
+          JSON.stringify(tool.inputSchema),
+          tool.schemaHash,
+          tool.enabled,
+          tool.catalogRevision,
+        ],
       );
     }
     const keys = catalog.tools.map((tool) => tool.key);
     if (keys.length === 0) {
-      await client.query("UPDATE tool_catalog_projection SET enabled = false, synced_at = now()");
+      await client.query(
+        "UPDATE tool_catalog_projection SET enabled = false, synced_at = now()",
+      );
     } else {
-      await client.query("UPDATE tool_catalog_projection SET enabled = false, synced_at = now() WHERE NOT (tool_key = ANY($1::text[]))", [keys]);
+      await client.query(
+        "UPDATE tool_catalog_projection SET enabled = false, synced_at = now() WHERE NOT (tool_key = ANY($1::text[]))",
+        [keys],
+      );
     }
   });
   return catalog.tools;

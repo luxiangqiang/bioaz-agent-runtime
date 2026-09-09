@@ -224,7 +224,7 @@ SQL 中有两层唯一性：
 
 - `onToolStart`：为 SDK 调用 ID 分配新的审计 UUID，保存 arguments、running 状态，再发 `tool.started`。
 - `onToolEnd`：保存 result 和 finished_at，改为 completed，再发 `tool.completed`。
-- `onToolError`：保存 failed 和 error_code，不单独发送 tool.failed 事件。
+- `onToolError`：保存 failed 和 error_code，再发送 `tool.failed`；事件仅包含调用 ID 和工具名，不暴露内部错误。Agent 可能处理工具错误后继续回复，因此工具终态独立于 Run 终态。
 - 文本 callback：立即发送 `message.delta`，不会每个 token 写数据库。
 
 SSE 中 `toolCallId` 是平台审计 ID，不是 SDK callback ID，也不保证等于模型提供的 tool call ID。排查时应沿 `tool_call_audits.run_id` 关联 Run。
@@ -425,14 +425,16 @@ data: {"type":"run.started","runId":"..."}
 | --- | --- | --- |
 | `run.started` | runId | 已创建运行记录 |
 | `message.delta` | delta | 文本片段 |
-| `tool.started` / `tool.completed` | toolCallId, tool | 工具审计生命周期 |
+| `tool.started` / `tool.completed` / `tool.failed` | toolCallId, tool | 单次工具审计开始、完成、失败；不传递参数、结果或内部异常 |
 | `run.completed` | runId | 成功终态已持久化 |
 | `run.failed` | runId, error | 执行失败；创建前错误可能没有 runId |
 | `run.cancelled` | runId | 取消终态 |
 
 body 校验发生在开启 SSE 之前，失败可得到 HTTP 400 JSON；后续执行检查在 `flushHeaders()` 后，错误通过 HTTP 200 中的 run.failed 表达。JSON 错误中间件将 AppError 映射到指定状态、ZodError 映射 400、唯一冲突映射 409，其余异常记录日志后返回 500。
 
-没有事件序号、Last-Event-ID、重放日志或 SSE heartbeat；浏览器和代理不能把这个协议当作支持自动续传的事件订阅服务。
+Web 按 `toolCallId` 将工具状态显示在对应助手消息里，同名并发调用分别更新。Run 取消或失败会将页面仍在运行的调用标为已取消；断线或缺失工具结束事件时显示状态未知。已收到的完成和失败状态不会被 Run 终态覆盖。
+
+没有事件序号、Last-Event-ID、重放日志或 SSE heartbeat；浏览器和代理不能把这个协议当作支持自动续传的事件订阅服务。工具展示仅使用当前页面收到的事件，`GET /v1/threads/:id` 仍只返回 Thread 和持久化消息，不恢复审计记录。
 
 ## 9. 失败、取消与恢复边界
 
@@ -590,11 +592,14 @@ Web 表单与 DTO
 `tests/admin-deletion.integration.test.ts` 使用显式 `RUNTIME_DATABASE_TEST_URL` 验证已发布配置删除、Skill 引用拦截、旧会话和版本保留、新 Run/新会话/重新编辑发布拒绝、重复删除和已删除 Skill 绑定拒绝。数据库需先完成 0006；测试创建独立记录，并仅在收尾按记录 ID 使用 maintenance 清理。Catalog 同步在该测试中使用替身，不代表模型或 MCP 实际调用验收。
 
 
+**工具失败事件验证（2026-09-08）：** 类型检查、Lint 和 10 项测试通过，7 项数据库集成测试因未设置测试库变量跳过。新增 Run service 测试使用执行器和数据库替身，确认工具失败后立即发送 `tool.failed`、同名重试使用不同调用 ID、内部异常不进入工具 SSE，以及恢复后仍可发送 `run.completed`；未执行真实模型或 MCP 跨服务联调。
+
 ### 12.1 测试对应哪些保证
 
 | 文件 / 命令 | 验证内容 | 条件 |
 | --- | --- | --- |
 | [src/shared/contracts.test.ts](./src/shared/contracts.test.ts) | Run body、额外覆盖字段拒绝、消息长度 | 无数据库 |
+| [src/modules/runs/service.test.ts](./src/modules/runs/service.test.ts) | 工具失败即时 SSE、同名调用 ID 隔离、恢复后 Run 完成、不泄露内部工具异常 | 执行器和数据库使用替身 |
 | [src/http/internal-network.test.ts](./src/http/internal-network.test.ts) | Tool scope 编码 | 无数据库；不是私网隔离验收 |
 | [tests/rls.integration.test.ts](./tests/rls.integration.test.ts) | 用户隔离、越权写、版本不可变、Thread 不换绑、永久删除和旧回收站结构移除 | 明确设置测试 DB URL，完成所有迁移；会写入并清理测试记录 |
 | `corepack pnpm smoke:mcp` | Web Catalog/MCP 的 Host/Origin、scope、真实时间工具、Schema mismatch | Web 和其数据库已准备；不需模型或 Runtime HTTP 监听，但 config 必填项仍需存在 |
