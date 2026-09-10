@@ -5,13 +5,21 @@ import { runRequestSchema } from "../../shared/contracts.js";
 import { AppError, notFound } from "../../shared/errors.js";
 import { loadAgentConfiguration, type AgentRuntimeConfig } from "../agents/service.js";
 import { executeDeepAgent } from "../execution/deep-agent-runner.js";
+import type { ToolDisplayResult } from "../execution/tool-display.js";
 import { loadThreadForRun } from "../threads/service.js";
 
 export type RunEvent =
   | { type: "run.started"; runId: string }
   | { type: "message.delta"; delta: string }
+  | { type: "tool.requested"; toolCallId: string; tool: string }
   | { type: "tool.started"; toolCallId: string; tool: string }
-  | { type: "tool.completed"; toolCallId: string; tool: string }
+  | {
+      type: "tool.completed";
+      toolCallId: string;
+      tool: string;
+      displayName?: string;
+      result?: ToolDisplayResult;
+    }
   | { type: "tool.failed"; toolCallId: string; tool: string }
   | { type: "run.completed"; runId: string }
   | { type: "run.failed"; runId: string; error: string }
@@ -110,77 +118,118 @@ export async function runThread(
     if (configurationError) throw configurationError;
     if (!agent) throw new Error("AGENT_CONFIGURATION_UNAVAILABLE");
     const history = await loadThreadForRun(userId, threadId);
-    const answer = await executeDeepAgent({
+    let answer = "";
+    const execution = executeDeepAgent({
       agent,
       userId,
       runId,
       messages: history.messages,
       signal: controller.signal,
-      observer: {
-        onText: (delta) => emit({ type: "message.delta", delta }),
-        onToolStart: async (callId, name, args) => {
+    });
+    for await (const event of execution) {
+      if (event.type === "message.delta") {
+        await emit(event);
+        continue;
+      }
+      if (event.type === "execution.completed") {
+        answer = event.text;
+        continue;
+      }
+      if (event.type === "tool.requested") {
+        let audit = toolAudits.get(event.callId);
+        if (!audit) {
           const auditId = randomUUID();
-          toolAudits.set(callId, { auditId, tool: name });
+          audit = { auditId, tool: event.name };
+          toolAudits.set(event.callId, audit);
           await withUser(userId, (client) =>
             client
               .query(
                 `INSERT INTO tool_call_audits(id, user_id, thread_id, run_id, tool_key, status, arguments)
-             VALUES ($1, $2, $3, $4, $5, 'running', $6::jsonb)`,
+             VALUES ($1, $2, $3, $4, $5, 'requested', $6::jsonb)`,
                 [
                   auditId,
                   userId,
                   threadId,
                   runId,
-                  name,
-                  JSON.stringify(jsonValue(args)),
+                  event.name,
+                  JSON.stringify(jsonValue(event.input)),
                 ],
               )
               .then(() => undefined),
           );
-          await emit({ type: "tool.started", toolCallId: auditId, tool: name });
-        },
-        onToolEnd: async (callId, output) => {
-          const audit = toolAudits.get(callId);
-          if (!audit) return;
-          await withUser(userId, (client) =>
-            client
-              .query(
-                `UPDATE tool_call_audits SET status = 'completed', result = $2::jsonb, finished_at = now() WHERE id = $1`,
-                [audit.auditId, JSON.stringify(jsonValue(output))],
-              )
-              .then(() => undefined),
-          );
-          await emit({
-            type: "tool.completed",
-            toolCallId: audit.auditId,
-            tool: audit.tool,
-          });
-        },
-        onToolError: async (callId, error) => {
-          const audit = toolAudits.get(callId);
-          if (!audit) return;
-          await withUser(userId, (client) =>
-            client
-              .query(
-                `UPDATE tool_call_audits SET status = 'failed', error_code = $2, finished_at = now() WHERE id = $1`,
-                [
-                  audit.auditId,
-                  error instanceof Error
-                    ? error.message.slice(0, 200)
-                    : "TOOL_FAILED",
-                ],
-              )
-              .then(() => undefined),
-          );
-          // 工具失败可能被 Agent 恢复处理，必须单独通知页面；内部错误仅保留在审计中。
-          await emit({
-            type: "tool.failed",
-            toolCallId: audit.auditId,
-            tool: audit.tool,
-          });
-        },
-      },
-    });
+        }
+        await emit({ type: "tool.requested", toolCallId: audit.auditId, tool: audit.tool });
+        continue;
+      }
+
+      let audit = toolAudits.get(event.callId);
+      if (!audit) {
+        const auditId = randomUUID();
+        audit = { auditId, tool: event.name };
+        toolAudits.set(event.callId, audit);
+        await withUser(userId, (client) =>
+          client
+            .query(
+              `INSERT INTO tool_call_audits(id, user_id, thread_id, run_id, tool_key, status, arguments)
+               VALUES ($1, $2, $3, $4, $5, 'running', $6::jsonb)`,
+              [auditId, userId, threadId, runId, event.name, JSON.stringify(jsonValue("input" in event ? event.input : null))],
+            )
+            .then(() => undefined),
+        );
+      }
+      if (event.type === "tool.started") {
+        await withUser(userId, (client) =>
+          client
+            .query(
+              `UPDATE tool_call_audits SET status = 'running', arguments = $2::jsonb WHERE id = $1`,
+              [audit.auditId, JSON.stringify(jsonValue(event.input))],
+            )
+            .then(() => undefined),
+        );
+        await emit({ type: "tool.started", toolCallId: audit.auditId, tool: audit.tool });
+        continue;
+      }
+      if (event.type === "tool.completed") {
+        await withUser(userId, (client) =>
+          client
+            .query(
+              `UPDATE tool_call_audits
+                  SET status = 'completed', result = $2::jsonb, display_name = $3,
+                      display_result = $4::jsonb, finished_at = now()
+                WHERE id = $1`,
+              [
+                audit.auditId,
+                JSON.stringify(jsonValue(event.output)),
+                event.displayName ?? null,
+                event.result ? JSON.stringify(event.result) : null,
+              ],
+            )
+            .then(() => undefined),
+        );
+        await emit({
+          type: "tool.completed",
+          toolCallId: audit.auditId,
+          tool: audit.tool,
+          ...(event.displayName ? { displayName: event.displayName } : {}),
+          ...(event.result ? { result: event.result } : {}),
+        });
+        continue;
+      }
+      await withUser(userId, (client) =>
+        client
+          .query(
+            `UPDATE tool_call_audits SET status = 'failed', error_code = $2, finished_at = now() WHERE id = $1`,
+            [
+              audit.auditId,
+              event.error instanceof Error ? event.error.message.slice(0, 200) : "TOOL_FAILED",
+            ],
+          )
+          .then(() => undefined),
+      );
+      // 工具失败可能被 Agent 恢复处理，必须单独通知页面；内部错误仅保留在审计中。
+      await emit({ type: "tool.failed", toolCallId: audit.auditId, tool: audit.tool });
+    }
+    if (!answer) throw new Error("EMPTY_AGENT_RESPONSE");
     await withUser(userId, async (client) => {
       await client.query(
         `INSERT INTO messages(user_id, thread_id, run_id, role, content)
@@ -213,7 +262,7 @@ export async function runThread(
         [runId, status, code],
       );
       await client.query(
-        "UPDATE tool_call_audits SET status = 'cancelled', error_code = $2, finished_at = now() WHERE run_id = $1 AND status = 'running'",
+        "UPDATE tool_call_audits SET status = 'cancelled', error_code = $2, finished_at = now() WHERE run_id = $1 AND status IN ('requested', 'running')",
         [runId, code],
       );
     });

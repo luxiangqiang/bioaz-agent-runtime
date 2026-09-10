@@ -35,6 +35,7 @@ suite("实时配置破坏性迁移", () => {
       await client.query("INSERT INTO tool_call_audits(user_id,thread_id,run_id,tool_key,status) VALUES ($1,$2,$3,'time','completed')",[user,thread,run]);
       await client.query("COMMIT; BEGIN");
       await client.query(await readFile("db/migrations/0007_live_agent_configuration.sql", "utf8"));
+      await client.query(await readFile("db/migrations/0008_streamed_tool_display.sql", "utf8"));
       await client.query("COMMIT; BEGIN; SELECT set_config('app.maintenance', 'on', true)");
       for (const table of ["agent_definitions","skill_definitions","agent_skills","agent_tools","threads","messages","runs","tool_call_audits"]) {
         expect(Number((await client.query(`SELECT count(*) FROM ${table}`)).rows[0].count)).toBe(0);
@@ -46,6 +47,17 @@ suite("实时配置破坏性迁移", () => {
       expect(columns.rows).toEqual([]);
       const trigger = await client.query("SELECT 1 FROM pg_trigger WHERE tgname = 'threads_agent_pinned'");
       expect(trigger.rowCount).toBe(1);
+      const toolAuditColumns = await client.query(
+        "SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name='tool_call_audits' AND column_name IN ('display_name','display_result') ORDER BY column_name",
+      );
+      expect(toolAuditColumns.rows).toEqual([
+        { column_name: "display_name" },
+        { column_name: "display_result" },
+      ]);
+      const toolAuditStatus = await client.query(
+        "SELECT pg_get_constraintdef(oid) AS definition FROM pg_constraint WHERE conname='tool_call_audits_status_check'",
+      );
+      expect(toolAuditStatus.rows[0].definition).toContain("requested");
       expect((await client.query("SELECT to_regprocedure('reject_published_version_mutation()') AS name")).rows[0].name).toBeNull();
       await client.query("ROLLBACK");
     } finally { await client.query("ROLLBACK"); client.release(); await pool.end(); }

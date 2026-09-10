@@ -77,13 +77,14 @@ Runtime 不负责浏览器登录、密码、User 管理和工具实现代码，�
 | [src/modules/skills/service.ts](./src/modules/skills/service.ts)                           | `createSkill`, `updateSkill`, `deleteSkill`                                                  | 文本 Skill 当前内容与软删除                 |
 | [src/modules/threads/service.ts](./src/modules/threads/service.ts)                         | `createThread`, `getThread`, `loadThreadForRun`, `deleteThread` | 按用户读取与写入会话                        |
 | [src/modules/runs/service.ts](./src/modules/runs/service.ts)                               | `runThread`, `cancelRun`, `RunEvent`                            | 并发控制、持久化、审计、取消、事件          |
-| [src/modules/execution/deep-agent-runner.ts](./src/modules/execution/deep-agent-runner.ts) | `executeDeepAgent`, `RunObserver`                               | 装配模型与 MCP，将 SDK 回调映射到平台       |
+| [src/modules/execution/deep-agent-runner.ts](./src/modules/execution/deep-agent-runner.ts) | `executeDeepAgent`, `DeepAgentExecutionEvent`                  | 装配模型与 MCP，将单一 stream 投影为平台事件 |
+| [src/modules/execution/tool-display.ts](./src/modules/execution/tool-display.ts)           | `extractToolDisplay`                                          | 校验 MCP 提供的安全工具展示结果             |
 | [src/shared/contracts.ts](./src/shared/contracts.ts)                                       | `runRequestSchema`                                              | Run body 的严格合同                         |
 | [src/shared/errors.ts](./src/shared/errors.ts)                                             | `AppError`, `errorMiddleware`                                   | JSON 错误映射                               |
 
 目录约定如下：`app.ts` 和 `server.ts` 只做组合与启动；业务能力进入 `modules/<业务>/`；配置、数据库和 HTTP 信任边界分别进入 `config/`、`database/`、`http/`；无业务归属的合同和错误进入 `shared/`。新增业务时优先建立独立模块目录，不把新 service 平铺回 `src/`。
 
-模块之间没有独立 RPC。路由直接调用模块 service，service 使用参数化 SQL；数据库实体没有 ORM model 层。修改一个行为时，优先沿入口函数追踪到对应模块的 SQL 和 observer，而不是增加无依据的抽象层。
+模块之间没有独立 RPC。路由直接调用模块 service，service 使用参数化 SQL；数据库实体没有 ORM model 层。修改一个行为时，优先沿入口函数追踪到对应模块的 SQL 和执行事件，而不是增加无依据的抽象层。
 
 ### 2.3 启动顺序
 
@@ -144,20 +145,22 @@ SQL 中有两层唯一性：
 
 用户消息保存后再次读取最近消息，确保本次输入包含在模型上下文中。`loadThreadForRun()` 取最近 50 条 Message，按时间和 ID 倒序取出后再反转为正序。会话页面 `getThread()` 读取的是完整历史，两者用途不同。
 
-`executeDeepAgent()` 得到配置、User/Run ID、消息、AbortSignal 和 RunObserver。工具回调与 SQL 配合：
+`executeDeepAgent()` 得到配置、User/Run ID、消息和 AbortSignal，只调用一次 DeepAgent `stream()`。它同时订阅 `updates`、`messages`、`tools`、`values` 四种模式，再归一为 `DeepAgentExecutionEvent`；不再执行 `invoke()`，也不再注入自定义 callback observer：
 
-- `onToolStart`：为 SDK 调用 ID 分配新的审计 UUID，保存 arguments、running 状态，再发 `tool.started`。
-- `onToolEnd`：保存 result 和 finished_at，改为 completed，再发 `tool.completed`。
-- `onToolError`：保存 failed 和 error_code，再发送 `tool.failed`；事件仅包含调用 ID 和工具名，不暴露内部错误。普通业务工具错误允许 Agent 恢复；绑定失效会终止 Run。
-- 文本 callback：立即发送 `message.delta`，不会每个 token 写数据库。
+- `updates` 中完整的模型 ToolCall → `tool.requested`，表示模型已经决定调用哪个工具并携带完整参数；Runtime 此时创建 requested 审计。
+- `tools` 的 start/end/error → `tool.started` / `tool.completed` / `tool.failed`，依次推进审计。原始参数、结果、错误只写审计，不进入 SSE。
+- `messages` 中 AI 文本片段 → `message.delta`，不会逐 token 写数据库；不投影模型内部 reasoning。
+- 最后一个 `values` 快照 → `execution.completed`，其最后一条有效 AI 文本是唯一持久化的最终回答。
 
-SSE 中 `toolCallId` 是平台审计 ID，不是 SDK callback ID，也不保证等于模型提供的 tool call ID。排查时应沿 `tool_call_audits.run_id` 关联 Run。会话详情也使用这个稳定关系，把审计的安全展示字段归入同一 `run_id` 的 assistant Message，不在 Message JSON 中复制一份审计数据。
+SDK 正常提供模型 tool call ID 时，四种 stream 事件按该 ID 关联；缺失时执行器用工具名队列和 Run 内 fallback ID 兜底。`runThread()` 再为这个 Run 内 ID 分配平台审计 UUID。SSE 中 `toolCallId` 始终是平台审计 ID，不是 SDK callback ID 或模型 ID；排查时应沿 `tool_call_audits.run_id` 关联 Run。
+
+完成事件可额外携带 `displayName` 与 `result`。它们不是从原始结果自动截取，而是 Web 工具实现通过 MCP `_meta.bioaz` 生成的白名单展示数据，Runtime 经过长度和结构校验后才持久化到 `display_name`、`display_result` 并投影到 SSE。没有有效展示数据时仍完成调用，但页面只显示名称和状态。
 
 ### 5.4 收尾：数据库先完成，再通知前端
 
-执行成功后，在同一用户事务内插入最终 assistant Message、将 Run 改为 completed、更新 Thread 时间，然后发出 `run.completed`。后续 `getThread()` 读取完整历史时，会按 Message 与 Tool Audit 共同的 `run_id` 返回 `toolCalls: [{ id, name, status }]`；历史 running 审计映射为 interrupted，表示进程中断后终态未知。
+执行成功后，在同一用户事务内插入最终 assistant Message、将 Run 改为 completed、更新 Thread 时间，然后发出 `run.completed`。后续 `getThread()` 读取完整历史时，会按 Message 与 Tool Audit 共同的 `run_id` 返回安全投影 `toolCalls: [{ id, name, displayName, status, result }]`；历史 requested/running 审计映射为 interrupted，表示进程中断后终态未知。
 
-失败或被中止时，更新 Run 的终态和错误码；仍处于 running 的工具审计改为 cancelled。用户已提交的 Message 保留，部分 assistant token 不持久化。随后发出 `run.failed` 或 `run.cancelled`，finally 清理定时器、断线监听和 activeRuns。
+失败或被中止时，更新 Run 的终态和错误码；仍处于 requested/running 的工具审计改为 cancelled。用户已提交的 Message 保留，部分 assistant token 不持久化。随后发出 `run.failed` 或 `run.cancelled`，finally 清理定时器、断线监听和 activeRuns。
 
 模型调用期间没有一直占用一个数据库事务；开始、每个工具审计和最终收尾分别使用短事务。这样不会为了等待模型而长期持有同一事务，但也意味着执行及其多个审计写入不是全局原子操作。
 
@@ -169,9 +172,9 @@ SSE 中 `toolCallId` 是平台审计 ID，不是 SDK callback ID，也不保证�
 
 Web 对全部请求 key 执行一致性检查后返回 tools/list；Runtime 不再维护版本 Hash 或版本工具集合比较。建连失败发生在调用模型前。SDK 包装的明确绑定错误归一为 `AGENT_TOOL_BINDING_INVALID`，网络错误保持原语义。
 
-ChatOpenAI 使用本次配置的 modelId、temperature=0、streaming=true；DeepAgent 使用当前 Prompt 与 Skill、`checkpointer: false`。递归限制为 `MAX_AGENT_STEPS * 2 + 1`，不等同于精确工具调用次数。
+ChatOpenAI 使用本次配置的 modelId、temperature=0、streaming=true；DeepAgent 使用当前 Prompt 与 Skill、`checkpointer: false`。执行器消费一次多模式 `stream()`，不会在流结束后再 `invoke()`，因此模型和工具不会被重复执行。递归限制为 `MAX_AGENT_STEPS * 2 + 1`，不等同于精确工具调用次数。
 
-工具调用中绑定失效触发专用 AbortController，中止后续步骤；即使模型试图恢复回答，Run 仍失败。普通业务工具错误仍允许恢复。最终无有效文本报 EMPTY_AGENT_RESPONSE，finally 关闭 MCP。
+工具调用中绑定失效由 `toolBindingGuard` 的 `wrapToolCall` 在执行边界捕获并触发专用 AbortController，而不是依赖 stream/callback 到达时机；即使 Agent 图把普通工具异常转成 ToolMessage，Run 仍失败。普通业务工具错误仍允许恢复。最终无有效文本报 EMPTY_AGENT_RESPONSE，finally 关闭 MCP。
 
 ### 6.2 平台 Skill 如何进入模型
 
@@ -193,9 +196,9 @@ SDK 的临时文件/工作状态存在本次调用内，不等于读写服务器
 
 持久化权威是 Runtime 的 Messages。下一轮重新装配时只回放最近 user/assistant 文本，不回放完整工具交互图，也没有恢复上次 LangGraph checkpoint。
 
-LLM callback 会汇总调用期间的 token，最终保存的却是最后一条有效 AI 文本。多次模型输出或 SDK 内部流程可能使浏览器看到的流片段与最终入库文本不完全相同，不能把所有 delta 拼接当成权威历史。
+`messages` stream 会发送调用期间的 AI 文本片段，最终保存的却是最后一个 `values` 状态里的最后一条有效 AI 文本。多次模型输出或 SDK 内部流程可能使浏览器看到的流片段与最终入库文本不完全相同，不能把所有 delta 拼接当成权威历史。
 
-工具 callback 按名称记录，并未过滤成“仅 Web 注册工具”；加入或启用 SDK 内置工具后，审计中可能出现对应名称。审计 status 表示 callback 路径的成功或失败，不自动等价于业务操作成功。当前没有计费、token 用量或自定义 LangSmith trace URL 入库逻辑。
+`tools` stream 按名称记录，并未过滤成“仅 Web 注册工具”；加入或启用 SDK 内置工具后，审计中可能出现对应名称。审计 status 表示 SDK 工具生命周期的完成或失败，不自动等价于工具所代表的业务操作成功。当前没有计费、token 用量或自定义 LangSmith trace URL 入库逻辑。
 
 ## 7. 数据模型、RLS 与事务
 
@@ -215,7 +218,7 @@ erDiagram
 
 `agent_definitions` 保存 system_prompt、model_id、enabled、deleted_at；`skill_definitions` 保存 content、enabled、deleted_at。关系表保留 position；agent_skills 对本地 Skill 有外键，agent_tools.tool_key 没有跨库外键。
 
-Thread 保留 user_id、agent_id、title；Run 保留 thread_id、client_message_id、status、时间与 error_code。Message 和 Tool Audit 都通过 run_id 归属一次运行，Tool Audit 保存 arguments、result、error_code、status 和起止时间；会话接口只投影可展示的调用 ID、工具名和状态。两者与用户 RLS 结构继续保留。没有版本表或 Tool 投影。Web 的 users 与 tool_definitions 不在 Runtime 数据库中。
+Thread 保留 user_id、agent_id、title；Run 保留 thread_id、client_message_id、status、时间与 error_code。Message 和 Tool Audit 都通过 run_id 归属一次运行。Tool Audit 的状态为 requested/running/completed/failed/cancelled，并保存 arguments、原始 result、error_code、起止时间以及独立的 display_name/display_result；会话接口只投影可安全展示的字段，不下发原始审计内容。两者与用户 RLS 结构继续保留。没有版本表或 Tool 投影。Web 的 users 与 tool_definitions 不在 Runtime 数据库中。
 
 `schema_migrations` 继续记录迁移文件、checksum 和执行时间。
 
@@ -248,7 +251,7 @@ Web 登录会话
 
 ### 7.4 迁移历史与永久删除
 
-历史 0001–0006 不可修改。追加 [0007_live_agent_configuration.sql](./db/migrations/0007_live_agent_configuration.sql)：清空用户授权的全部配置和会话业务表，移除版本和投影结构，重命名当前字段及关系表，重建只锁定 Thread.agent_id 的触发器。
+历史 0001–0007 不可修改。[0007_live_agent_configuration.sql](./db/migrations/0007_live_agent_configuration.sql) 清空用户授权的全部配置和会话业务表，移除版本和投影结构，重命名当前字段及关系表，重建只锁定 Thread.agent_id 的触发器。追加的 [0008_streamed_tool_display.sql](./db/migrations/0008_streamed_tool_display.sql) 为工具审计增加 requested 状态与安全展示字段，不修改原始 arguments/result 的审计用途。
 
 配套 Web 迁移只删除 catalog_revision，完整保留 Tool 记录、当前 Schema、实现关联、启用状态和账号认证数据。迁移账本保留；不从发布版本回填，也不创建历史归档表。
 
@@ -320,14 +323,17 @@ data: {"type":"run.started","runId":"..."}
 | ------------------------------------------------- | ---------------- | -------------------------------------------------------- |
 | `run.started`                                     | runId            | 已创建运行记录                                           |
 | `message.delta`                                   | delta            | 文本片段                                                 |
-| `tool.started` / `tool.completed` / `tool.failed` | toolCallId, tool | 单次工具审计开始、完成、失败；不传递参数、结果或内部异常 |
+| `tool.requested`                                  | toolCallId, tool | 模型已选择工具并建立 requested 审计，不传递参数          |
+| `tool.started`                                    | toolCallId, tool | 工具实际开始执行                                         |
+| `tool.completed`                                  | toolCallId, tool, displayName?, result? | 工具完成；可带经过校验的安全展示摘要，不传原始结果 |
+| `tool.failed`                                     | toolCallId, tool | 工具失败；内部异常只保留在审计                           |
 | `run.completed`                                   | runId            | 成功终态已持久化                                         |
 | `run.failed`                                      | runId, error     | 执行失败；创建前错误可能没有 runId                       |
 | `run.cancelled`                                   | runId            | 取消终态                                                 |
 
 body 校验发生在开启 SSE 之前，失败可得到 HTTP 400 JSON；后续执行检查在 `flushHeaders()` 后，错误通过 HTTP 200 中的 run.failed 表达。JSON 错误中间件将 AppError 映射到指定状态、ZodError 映射 400、唯一冲突映射 409，其余异常记录日志后返回 500。
 
-Web 按 `toolCallId` 将实时工具状态显示在对应助手消息里，同名并发调用分别更新。Run 取消或失败会将页面仍在运行的调用标为已取消；断线或缺失工具结束事件时显示状态未知。已收到的完成和失败状态不会被 Run 终态覆盖。刷新或切换会话后，`GET /v1/threads/:id` 按共同 `run_id` 返回历史 `toolCalls`；只包含 id、name、status，不暴露 arguments、result 或 error_code。
+Web 按 `toolCallId` 将 requested、running 和终态显示在对应助手消息里，同名并发调用分别更新。Run 取消或失败会将页面仍处于 requested/running 的调用标为已取消；断线或缺失工具结束事件时显示状态未知。已收到的完成和失败状态不会被 Run 终态覆盖。刷新或切换会话后，`GET /v1/threads/:id` 按共同 `run_id` 返回历史 `toolCalls`；包含 id、name、displayName、status 和可选的安全 result，不暴露 arguments、原始 result 或 error_code。
 
 没有事件序号、Last-Event-ID、重放日志或 SSE heartbeat；浏览器和代理不能把这个协议当作支持自动续传的事件订阅服务。实时工具状态仍不支持 SSE 续传，但连接结束后可重新读取 Thread，用已经持久化的最终消息和工具审计恢复历史展示。
 
@@ -443,7 +449,7 @@ corepack pnpm start
 
 新增 Tool 在 Web Registry 编写输入 Schema 和执行实现，登记到 tool_definitions，再把 key 保存到 Agent；Runtime 不新增工具实现或目录同步逻辑。Schema 变更需确认数据库与当前实现 Hash 一致，调用参数按当前实现校验。
 
-新增用户内容表/API 必须带 user_id、RLS、本地外键和 withUser。SSE 改动同步 RunEvent、observer、Web 解析与测试。私网信任、请求范围、错误传播及文档应在两仓库保持一致。
+新增用户内容表/API 必须带 user_id、RLS、本地外键和 withUser。SSE 改动同步 `DeepAgentExecutionEvent`、`RunEvent`、Web 解析与测试。私网信任、请求范围、错误传播及文档应在两仓库保持一致。
 
 ## 12. 验证与运行维护
 

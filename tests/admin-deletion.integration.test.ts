@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import type { AgentRuntimeConfig } from "../src/modules/agents/service.js";
-import type { RunObserver } from "../src/modules/execution/deep-agent-runner.js";
 
 const mocks = vi.hoisted(() => ({ execute: vi.fn() }));
 vi.mock("../src/config/index.js", () => ({ config: () => ({
@@ -37,6 +36,14 @@ suite("实时配置与删除的真实数据库边界", () => {
     return events;
   }
 
+  /** 为真实 Run 服务提供最小的异步执行结果。 */
+  function answer(text: string) {
+    return (async function* () {
+      yield { type: "message.delta", delta: text } as const;
+      yield { type: "execution.completed", text } as const;
+    })();
+  }
+
   afterAll(async () => {
     await transaction(async (client) => {
       await client.query("SELECT set_config('app.maintenance', 'on', true)");
@@ -51,7 +58,10 @@ suite("实时配置与删除的真实数据库边界", () => {
     const { agent, skill, thread } = await fixture();
     expect((await listAvailableAgents()).some((item) => item.id === agent.id)).toBe(true);
     const seen: AgentRuntimeConfig[] = [];
-    mocks.execute.mockImplementation(async ({ agent: config }: { agent: AgentRuntimeConfig }) => { seen.push(config); return "ok"; });
+    mocks.execute.mockImplementation(({ agent: config }: { agent: AgentRuntimeConfig }) => {
+      seen.push(config);
+      return answer("ok");
+    });
     expect((await run(thread.id)).at(-1)?.type).toBe("run.completed");
     await updateSkill(skill.id, { ...skill, content: "new skill" });
     await updateAgent(agent.id, { ...agent, systemPrompt: "new prompt", toolKeys: ["arbitrary-tool"] });
@@ -67,11 +77,13 @@ suite("实时配置与删除的真实数据库边界", () => {
 
   it("工具过程写入审计表，并通过 Run 归入最终助手回复", async () => {
     const { thread } = await fixture();
-    mocks.execute.mockImplementation(async ({ observer }: { observer: RunObserver }) => {
-      await observer.onToolStart("sdk-call", "get_current_time", { timezone: "Asia/Shanghai" });
-      await observer.onToolEnd("sdk-call", { text: "2026-09-09 12:00" });
-      return "现在是 12 点";
-    });
+    mocks.execute.mockReturnValue((async function* () {
+      yield { type: "tool.requested", callId: "sdk-call", name: "get_current_time", input: { timezone: "Asia/Shanghai" } } as const;
+      yield { type: "tool.started", callId: "sdk-call", name: "get_current_time", input: { timezone: "Asia/Shanghai" } } as const;
+      yield { type: "tool.completed", callId: "sdk-call", name: "get_current_time", output: { text: "2026-09-09 12:00" } } as const;
+      yield { type: "message.delta", delta: "现在是 12 点" } as const;
+      yield { type: "execution.completed", text: "现在是 12 点" } as const;
+    })());
 
     await run(thread.id);
 
@@ -117,7 +129,7 @@ suite("实时配置与删除的真实数据库边界", () => {
     expect(rows.rows).toEqual([{ status: "failed", error_code: "AGENT_SKILL_BINDING_INVALID" }]);
     expect((await getThread(userId, thread.id)).messages).toHaveLength(1);
     await updateAgent(agent.id, { ...agent, skillIds: [] });
-    mocks.execute.mockResolvedValue("fixed");
+    mocks.execute.mockImplementation(() => answer("fixed"));
     expect((await run(thread.id)).at(-1)?.type).toBe("run.completed");
   });
 
@@ -138,7 +150,10 @@ suite("实时配置与删除的真实数据库边界", () => {
   it("失败 Run 保持消息幂等，未知 Tool 保存成功后可记录运行失败", async () => {
     const { agent, thread } = await fixture();
     await updateAgent(agent.id, { ...agent, toolKeys: ["not-registered"] });
-    mocks.execute.mockRejectedValue(new Error("AGENT_TOOL_BINDING_INVALID"));
+    mocks.execute.mockImplementation(() => (async function* () {
+      yield* [];
+      throw new Error("AGENT_TOOL_BINDING_INVALID");
+    })());
     const messageId = randomUUID();
     expect((await run(thread.id, messageId)).at(-1)).toMatchObject({ error: "AGENT_TOOL_BINDING_INVALID" });
     await expect(run(thread.id, messageId)).rejects.toMatchObject({ code: "RUN_ALREADY_EXISTS" });

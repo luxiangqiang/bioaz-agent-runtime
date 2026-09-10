@@ -59,14 +59,16 @@ export async function getThread(userId: string, threadId: string) {
                   COALESCE(
                     (
                       SELECT jsonb_agg(
-                               jsonb_build_object(
+                               jsonb_strip_nulls(jsonb_build_object(
                                  'id', audit.id,
                                  'name', audit.tool_key,
+                                 'displayName', COALESCE(audit.display_name, audit.tool_key),
                                  'status', CASE
-                                   WHEN audit.status = 'running' THEN 'interrupted'
+                                   WHEN audit.status IN ('requested', 'running') THEN 'interrupted'
                                    ELSE audit.status
-                                 END
-                               )
+                                 END,
+                                 'result', audit.display_result
+                               ))
                                ORDER BY audit.started_at, audit.id
                              )
                         FROM tool_call_audits audit

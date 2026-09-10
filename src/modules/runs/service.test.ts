@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { RunObserver } from "../execution/deep-agent-runner.js";
+import type { DeepAgentExecutionEvent } from "../execution/deep-agent-runner.js";
 import { runThread, type RunEvent } from "./service.js";
 
 const mocks = vi.hoisted(() => ({ query: vi.fn(), execute: vi.fn(), configuration: vi.fn() }));
@@ -11,28 +11,71 @@ vi.mock("../agents/service.js", () => ({ loadAgentConfiguration: mocks.configura
 vi.mock("../threads/service.js", () => ({ loadThreadForRun: vi.fn().mockResolvedValue({ agent_id: "agent", messages: [] }) }));
 vi.mock("../execution/deep-agent-runner.js", () => ({ executeDeepAgent: mocks.execute }));
 
-describe("工具 SSE 生命周期", () => {
-  beforeEach(() => { vi.clearAllMocks(); mocks.query.mockResolvedValue({ rows: [] }); mocks.configuration.mockResolvedValue({}); });
+/** 将平台执行事件包装成 Runner 的异步生成器替身。 */
+function execution(items: DeepAgentExecutionEvent[]) {
+  return (async function* () {
+    yield* items;
+  })();
+}
 
-  it("工具失败后立即发送独立事件，即使 Agent 恢复并成功回复", async () => {
+describe("工具 SSE 生命周期", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.query.mockResolvedValue({ rows: [] });
+    mocks.configuration.mockResolvedValue({});
+  });
+
+  it("发送选择、开始和安全结果，并让失败工具不暴露内部错误", async () => {
     const events: RunEvent[] = [];
-    mocks.execute.mockImplementation(async ({ observer }: { observer: RunObserver }) => {
-      await observer.onToolStart("first", "get_current_time", {});
-      await observer.onToolError("first", new Error("private upstream detail"));
-      expect(events.map((event) => event.type)).toEqual(["run.started", "tool.started", "tool.failed"]);
-      await observer.onToolStart("second", "get_current_time", {});
-      await observer.onToolEnd("second", { text: "ok" });
-      await observer.onText("已重试成功");
-      return "已重试成功";
+    mocks.execute.mockReturnValue(execution([
+      { type: "tool.requested", callId: "first", name: "get_current_time", input: {} },
+      { type: "tool.started", callId: "first", name: "get_current_time", input: {} },
+      { type: "tool.failed", callId: "first", name: "get_current_time", error: new Error("private upstream detail") },
+      { type: "tool.requested", callId: "second", name: "get_current_time", input: {} },
+      { type: "tool.started", callId: "second", name: "get_current_time", input: {} },
+      {
+        type: "tool.completed",
+        callId: "second",
+        name: "get_current_time",
+        output: { raw: "private raw result" },
+        displayName: "Current time",
+        result: { summary: "已获取当前时间" },
+      },
+      { type: "message.delta", delta: "已重试成功" },
+      { type: "execution.completed", text: "已重试成功" },
+    ]));
+
+    await runThread(
+      "user",
+      "thread",
+      { message: "查询时间", client_message_id: "86d27f36-af77-4a52-9857-0142404c87ee" },
+      (event) => { events.push(event); },
+    );
+
+    expect(events.map((event) => event.type)).toEqual([
+      "run.started",
+      "tool.requested",
+      "tool.started",
+      "tool.failed",
+      "tool.requested",
+      "tool.started",
+      "tool.completed",
+      "message.delta",
+      "run.completed",
+    ]);
+    const first = events[1] as Extract<RunEvent, { type: "tool.requested" }>;
+    const second = events[4] as Extract<RunEvent, { type: "tool.requested" }>;
+    expect(events[3]).toEqual({ type: "tool.failed", toolCallId: first.toolCallId, tool: "get_current_time" });
+    expect(events[6]).toEqual({
+      type: "tool.completed",
+      toolCallId: second.toolCallId,
+      tool: "get_current_time",
+      displayName: "Current time",
+      result: { summary: "已获取当前时间" },
     });
-    await runThread("user", "thread", { message: "查询时间", client_message_id: "86d27f36-af77-4a52-9857-0142404c87ee" }, (event) => { events.push(event); });
-    expect(events.map((event) => event.type)).toEqual(["run.started", "tool.started", "tool.failed", "tool.started", "tool.completed", "message.delta", "run.completed"]);
-    const first = events[1] as Extract<RunEvent, { type: "tool.started" }>;
-    const second = events[3] as Extract<RunEvent, { type: "tool.started" }>;
-    expect(events[2]).toEqual({ type: "tool.failed", toolCallId: first.toolCallId, tool: "get_current_time" });
-    expect(events[4]).toEqual({ type: "tool.completed", toolCallId: second.toolCallId, tool: "get_current_time" });
     expect(first.toolCallId).not.toBe(second.toolCallId);
     expect(JSON.stringify(events)).not.toContain("private upstream detail");
+    expect(JSON.stringify(events)).not.toContain("private raw result");
     expect(mocks.query.mock.calls.some(([sql]) => sql.includes("status = 'failed'"))).toBe(true);
   });
 });
