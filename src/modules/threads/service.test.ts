@@ -15,8 +15,20 @@ describe("会话历史工具调用", () => {
 
   it("把同一 Run 的工具审计挂到对应助手消息，并保留数据库顺序", async () => {
     const toolCalls = [
-      { id: "audit-1", name: "get_current_time", displayName: "Current time", status: "completed", result: { summary: "已获取当前时间" } },
-      { id: "audit-2", name: "get_weather", displayName: "get_weather", status: "failed", result: null },
+      {
+        id: "audit-1",
+        name: "get_current_time",
+        displayName: "Current time",
+        status: "completed",
+        result: { summary: "已获取当前时间" },
+      },
+      {
+        id: "audit-2",
+        name: "get_weather",
+        displayName: "get_weather",
+        status: "failed",
+        result: null,
+      },
     ];
     mocks.query
       .mockResolvedValueOnce({
@@ -33,7 +45,8 @@ describe("会话历史工具调用", () => {
             toolCalls,
           },
         ],
-      });
+      })
+      .mockResolvedValueOnce({ rows: [] });
 
     const thread = await getThread("user", "thread");
 
@@ -41,7 +54,9 @@ describe("会话历史工具调用", () => {
     const historySql = mocks.query.mock.calls[1][0] as string;
     expect(historySql).toContain("audit.run_id = m.run_id");
     expect(historySql).toContain("ORDER BY audit.started_at, audit.id");
-    expect(historySql).toContain("WHEN audit.status IN ('requested', 'running') THEN 'interrupted'");
+    expect(historySql).toContain(
+      "WHEN audit.status IN ('requested', 'running') THEN 'interrupted'",
+    );
     expect(historySql).toContain("'result', audit.display_result");
   });
 });

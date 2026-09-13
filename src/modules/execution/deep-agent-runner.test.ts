@@ -15,15 +15,22 @@ vi.mock("@langchain/mcp-adapters", () => ({
   },
 }));
 vi.mock("@langchain/openai", () => ({ ChatOpenAI: class {} }));
-vi.mock("langchain", () => ({ createMiddleware: (middleware: unknown) => middleware }));
+vi.mock("langchain", async (original) => ({
+  ...(await original<typeof import("langchain")>()),
+  createMiddleware: (middleware: unknown) => middleware,
+}));
 vi.mock("deepagents", () => ({
   createDeepAgent: (agentConfig: Record<string, unknown>) => {
     mocks.agentConfig = agentConfig;
-    return { stream: mocks.stream };
+    return { withConfig: () => ({ stream: mocks.stream }) };
   },
 }));
-vi.mock("../../config/index.js", () => ({ config: () => ({ MAX_AGENT_STEPS: 8 }) }));
-vi.mock("../../http/internal-network.js", () => ({ internalMcpHeaders: mocks.headers }));
+vi.mock("../../config/index.js", () => ({
+  config: () => ({ MAX_AGENT_STEPS: 8 }),
+}));
+vi.mock("../../http/internal-network.js", () => ({
+  internalMcpHeaders: mocks.headers,
+}));
 
 import { executeDeepAgent } from "./deep-agent-runner.js";
 
@@ -57,32 +64,70 @@ beforeEach(() => {
   mocks.agentConfig = undefined;
   mocks.getTools.mockResolvedValue([]);
   mocks.close.mockResolvedValue(undefined);
-  mocks.stream.mockResolvedValue(events([
-    ["values", { messages: [{ type: "ai", content: "ok" }] }],
-  ]));
+  mocks.stream.mockResolvedValue(
+    events([["values", { messages: [{ type: "ai", content: "ok" }] }]]),
+  );
 });
 
 describe("DeepAgent 单一流式执行链", () => {
   it("从同一 stream 投影模型选择、工具生命周期、文本和最终结果", async () => {
     const toolOutput = {
-      artifact: [{
-        type: "mcp_meta",
-        data: {
-          bioaz: {
-            displayName: "Current time",
-            result: { summary: "已获取当前时间" },
+      artifact: [
+        {
+          type: "mcp_meta",
+          data: {
+            bioaz: {
+              displayName: "Current time",
+              result: { summary: "已获取当前时间" },
+            },
           },
         },
-      }],
+      ],
     };
-    mocks.stream.mockResolvedValue(events([
-      ["updates", { model: { messages: [{ type: "ai", tool_calls: [{ id: "call-1", name: "get_current_time", args: { timezone: "UTC" } }] }] } }],
-      ["tools", { event: "on_tool_start", toolCallId: "call-1", name: "get_current_time", input: { timezone: "UTC" } }],
-      ["tools", { event: "on_tool_end", toolCallId: "call-1", name: "get_current_time", output: toolOutput }],
-      ["messages", [{ type: "ai", content: "现在" }, {}]],
-      ["messages", [{ type: "ai", content: "是中午" }, {}]],
-      ["values", { messages: [{ type: "ai", content: "现在是中午" }] }],
-    ]));
+    mocks.stream.mockResolvedValue(
+      events([
+        [
+          "updates",
+          {
+            model: {
+              messages: [
+                {
+                  type: "ai",
+                  tool_calls: [
+                    {
+                      id: "call-1",
+                      name: "get_current_time",
+                      args: { timezone: "UTC" },
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+        [
+          "tools",
+          {
+            event: "on_tool_start",
+            toolCallId: "call-1",
+            name: "get_current_time",
+            input: { timezone: "UTC" },
+          },
+        ],
+        [
+          "tools",
+          {
+            event: "on_tool_end",
+            toolCallId: "call-1",
+            name: "get_current_time",
+            output: toolOutput,
+          },
+        ],
+        ["messages", [{ type: "ai", content: "现在" }, {}]],
+        ["messages", [{ type: "ai", content: "是中午" }, {}]],
+        ["values", { messages: [{ type: "ai", content: "现在是中午" }] }],
+      ]),
+    );
 
     const received = [];
     for await (const event of executeDeepAgent(input())) received.push(event);
@@ -110,7 +155,9 @@ describe("DeepAgent 单一流式执行链", () => {
   });
 
   it("将 SDK 包装的建连错误恢复为稳定错误码，关闭连接且不调用模型", async () => {
-    mocks.getTools.mockRejectedValue(new Error('HTTP 409 {"error":"AGENT_TOOL_BINDING_INVALID"}'));
+    mocks.getTools.mockRejectedValue(
+      new Error('HTTP 409 {"error":"AGENT_TOOL_BINDING_INVALID"}'),
+    );
     await expect(async () => {
       for await (const _event of executeDeepAgent(input())) void _event;
     }).rejects.toThrow(/^AGENT_TOOL_BINDING_INVALID$/);
@@ -126,15 +173,25 @@ describe("DeepAgent 单一流式执行链", () => {
 
   it("工具执行中绑定失效，即使图捕获异常并产生回答也必须失败", async () => {
     mocks.stream.mockImplementation(async (_state, options) => {
-      const middleware = (mocks.agentConfig?.middleware as Array<{
-        wrapToolCall: (request: unknown, handler: (request: unknown) => Promise<unknown>) => Promise<unknown>;
-      }>)[0];
+      const middleware = (
+        mocks.agentConfig?.middleware as Array<{
+          wrapToolCall: (
+            request: unknown,
+            handler: (request: unknown) => Promise<unknown>,
+          ) => Promise<unknown>;
+        }>
+      )[0];
       return (async function* () {
-        await middleware.wrapToolCall({}, async () => {
-          throw new Error("MCP tool failed: AGENT_TOOL_BINDING_INVALID");
-        }).catch(() => undefined);
+        await middleware
+          .wrapToolCall({}, async () => {
+            throw new Error("MCP tool failed: AGENT_TOOL_BINDING_INVALID");
+          })
+          .catch(() => undefined);
         expect(options.signal.aborted).toBe(true);
-        yield ["values", { messages: [{ type: "ai", content: "recovered" }] }] as [string, unknown];
+        yield [
+          "values",
+          { messages: [{ type: "ai", content: "recovered" }] },
+        ] as [string, unknown];
       })();
     });
 
@@ -148,5 +205,23 @@ describe("DeepAgent 单一流式执行链", () => {
     await expect(async () => {
       for await (const _event of executeDeepAgent(input())) void _event;
     }).rejects.toThrow("ECONNREFUSED");
+  });
+  it("未被选用的子 Agent 工具绑定失效也在主模型运行前拒绝", async () => {
+    const parent = input();
+    mocks.getTools
+      .mockResolvedValueOnce([])
+      .mockRejectedValueOnce(new Error("AGENT_TOOL_BINDING_INVALID"));
+    await expect(async () => {
+      for await (const event of executeDeepAgent({
+        ...parent,
+        agent: {
+          ...parent.agent,
+          subagents: [{ ...parent.agent, agentId: "child" }],
+        },
+        onSubtaskEvent: async () => {},
+      }))
+        void event;
+    }).rejects.toThrow("AGENT_TOOL_BINDING_INVALID");
+    expect(mocks.stream).not.toHaveBeenCalled();
   });
 });

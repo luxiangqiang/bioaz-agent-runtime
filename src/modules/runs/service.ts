@@ -1,14 +1,20 @@
+import { recordSubtask } from "../subtasks/repository.js";
+import type { SubtaskEvent } from "../subtasks/delegation.js";
+import type { DeepAgentExecutionEvent } from "../execution/deep-agent-runner.js";
 import { randomUUID } from "node:crypto";
 import { config } from "../../config/index.js";
 import { withUser } from "../../database/index.js";
 import { runRequestSchema } from "../../shared/contracts.js";
 import { AppError, notFound } from "../../shared/errors.js";
-import { loadAgentConfiguration, type AgentRuntimeConfig } from "../agents/service.js";
+import {
+  loadAgentConfiguration,
+  type AgentRuntimeConfig,
+} from "../agents/service.js";
 import { executeDeepAgent } from "../execution/deep-agent-runner.js";
 import type { ToolDisplayResult } from "../execution/tool-display.js";
 import { loadThreadForRun } from "../threads/service.js";
 
-export type RunEvent =
+export type RunEvent = (
   | { type: "run.started"; runId: string }
   | { type: "message.delta"; delta: string }
   | { type: "tool.requested"; toolCallId: string; tool: string }
@@ -23,7 +29,9 @@ export type RunEvent =
   | { type: "tool.failed"; toolCallId: string; tool: string }
   | { type: "run.completed"; runId: string }
   | { type: "run.failed"; runId: string; error: string }
-  | { type: "run.cancelled"; runId: string };
+  | { type: "run.cancelled"; runId: string }
+  | SubtaskEvent
+) & { subtaskId?: string };
 
 const activeRuns = new Map<
   string,
@@ -64,14 +72,9 @@ export async function runThread(
       await client.query(
         `INSERT INTO runs(id, user_id, thread_id, client_message_id, status, started_at)
          VALUES ($1, $2, $3, $4, 'running', now())`,
-        [
-          runId,
-          userId,
-          threadId,
-          parsed.client_message_id,
-        ],
+        [runId, userId, threadId, parsed.client_message_id],
       );
-      // 占用会话后，在一次查询快照内解析配置。业务失败仍提交 Run 和用户消息，统一收尾。
+      // 查询当前运行 Agent 的相关关联关系以及子Agent
       try {
         agent = await loadAgentConfiguration(thread.agent_id, client);
       } catch (error) {
@@ -109,31 +112,36 @@ export async function runThread(
   if (connectionSignal?.aborted) onDisconnect();
   const timeout = setTimeout(
     () => controller.abort(new Error("RUN_TIMEOUT")),
-    config().RUN_TIMEOUT_MS,
+    agent?.subagents?.length
+      ? config().SUBAGENT_RUN_TIMEOUT_MS
+      : config().RUN_TIMEOUT_MS,
   );
 
   const toolAudits = new Map<string, { auditId: string; tool: string }>();
+  let eventChain = Promise.resolve();
+  let persistenceFailure: unknown;
   try {
     await emit({ type: "run.started", runId });
     if (configurationError) throw configurationError;
     if (!agent) throw new Error("AGENT_CONFIGURATION_UNAVAILABLE");
     const history = await loadThreadForRun(userId, threadId);
     let answer = "";
-    const execution = executeDeepAgent({
-      agent,
-      userId,
-      runId,
-      messages: history.messages,
-      signal: controller.signal,
-    });
-    for await (const event of execution) {
+    /** 主子执行共用一个串行持久化出口，写入成功后才向浏览器推送。 */
+    async function handle(event: DeepAgentExecutionEvent) {
+      controller.signal.throwIfAborted();
+
+      if ("subtask" in event) {
+        await recordSubtask(userId, threadId, runId, event);
+        await emit(event);
+        return;
+      }
       if (event.type === "message.delta") {
         await emit(event);
-        continue;
+        return;
       }
       if (event.type === "execution.completed") {
         answer = event.text;
-        continue;
+        return;
       }
       if (event.type === "tool.requested") {
         let audit = toolAudits.get(event.callId);
@@ -144,8 +152,8 @@ export async function runThread(
           await withUser(userId, (client) =>
             client
               .query(
-                `INSERT INTO tool_call_audits(id, user_id, thread_id, run_id, tool_key, status, arguments)
-             VALUES ($1, $2, $3, $4, $5, 'requested', $6::jsonb)`,
+                `INSERT INTO tool_call_audits(id, user_id, thread_id, run_id, tool_key, status, arguments, subtask_id)
+             VALUES ($1, $2, $3, $4, $5, 'requested', $6::jsonb, $7)`,
                 [
                   auditId,
                   userId,
@@ -153,13 +161,19 @@ export async function runThread(
                   runId,
                   event.name,
                   JSON.stringify(jsonValue(event.input)),
+                  event.subtaskId ?? null,
                 ],
               )
               .then(() => undefined),
           );
         }
-        await emit({ type: "tool.requested", toolCallId: audit.auditId, tool: audit.tool });
-        continue;
+        await emit({
+          type: "tool.requested",
+          toolCallId: audit.auditId,
+          tool: audit.tool,
+          ...(event.subtaskId ? { subtaskId: event.subtaskId } : {}),
+        });
+        return;
       }
 
       let audit = toolAudits.get(event.callId);
@@ -170,9 +184,19 @@ export async function runThread(
         await withUser(userId, (client) =>
           client
             .query(
-              `INSERT INTO tool_call_audits(id, user_id, thread_id, run_id, tool_key, status, arguments)
-               VALUES ($1, $2, $3, $4, $5, 'running', $6::jsonb)`,
-              [auditId, userId, threadId, runId, event.name, JSON.stringify(jsonValue("input" in event ? event.input : null))],
+              `INSERT INTO tool_call_audits(id, user_id, thread_id, run_id, tool_key, status, arguments, subtask_id)
+               VALUES ($1, $2, $3, $4, $5, 'running', $6::jsonb, $7)`,
+              [
+                auditId,
+                userId,
+                threadId,
+                runId,
+                event.name,
+                JSON.stringify(
+                  jsonValue("input" in event ? event.input : null),
+                ),
+                event.subtaskId ?? null,
+              ],
             )
             .then(() => undefined),
         );
@@ -186,8 +210,13 @@ export async function runThread(
             )
             .then(() => undefined),
         );
-        await emit({ type: "tool.started", toolCallId: audit.auditId, tool: audit.tool });
-        continue;
+        await emit({
+          type: "tool.started",
+          toolCallId: audit.auditId,
+          tool: audit.tool,
+          ...(event.subtaskId ? { subtaskId: event.subtaskId } : {}),
+        });
+        return;
       }
       if (event.type === "tool.completed") {
         await withUser(userId, (client) =>
@@ -210,10 +239,11 @@ export async function runThread(
           type: "tool.completed",
           toolCallId: audit.auditId,
           tool: audit.tool,
+          ...(event.subtaskId ? { subtaskId: event.subtaskId } : {}),
           ...(event.displayName ? { displayName: event.displayName } : {}),
           ...(event.result ? { result: event.result } : {}),
         });
-        continue;
+        return;
       }
       await withUser(userId, (client) =>
         client
@@ -221,14 +251,44 @@ export async function runThread(
             `UPDATE tool_call_audits SET status = 'failed', error_code = $2, finished_at = now() WHERE id = $1`,
             [
               audit.auditId,
-              event.error instanceof Error ? event.error.message.slice(0, 200) : "TOOL_FAILED",
+              event.error instanceof Error
+                ? event.error.message.slice(0, 200)
+                : "TOOL_FAILED",
             ],
           )
           .then(() => undefined),
       );
       // 工具失败可能被 Agent 恢复处理，必须单独通知页面；内部错误仅保留在审计中。
-      await emit({ type: "tool.failed", toolCallId: audit.auditId, tool: audit.tool });
+      await emit({
+        type: "tool.failed",
+        toolCallId: audit.auditId,
+        tool: audit.tool,
+        ...(event.subtaskId ? { subtaskId: event.subtaskId } : {}),
+      });
     }
+    const dispatch = (event: DeepAgentExecutionEvent): Promise<void> => {
+      const pending = eventChain.then(() => handle(event));
+      eventChain = pending.catch((error: unknown) => {
+        if (!controller.signal.aborted) {
+          persistenceFailure = error;
+          controller.abort(new Error("RUN_PERSISTENCE_FAILED"));
+        }
+      });
+      return pending;
+    };
+    // 开始执行主 Agent 任务，子 Agent 任务在主 Agent 内部被调度
+    const execution = executeDeepAgent({
+      agent, // 主 Agent 配置，包含直接子 Agent 的信息
+      userId, // 用户 ID，用于内部网络鉴权
+      runId, // 当前运行的唯一标识
+      messages: history.messages, // 历史消息记录
+      signal: controller.signal, // 运行中断信号
+      onSubtaskEvent: dispatch, // 子任务事件处理器
+    });
+    for await (const event of execution) await dispatch(event);
+    await eventChain;
+    if (persistenceFailure) throw persistenceFailure;
+    controller.signal.throwIfAborted();
     if (!answer) throw new Error("EMPTY_AGENT_RESPONSE");
     await withUser(userId, async (client) => {
       await client.query(
@@ -247,25 +307,40 @@ export async function runThread(
     });
     await emit({ type: "run.completed", runId });
   } catch (error) {
-    const cancelled = controller.signal.aborted;
+    await eventChain;
+    const cancelled = controller.signal.aborted && !persistenceFailure;
     const status = cancelled ? "cancelled" : "failed";
+    if (!controller.signal.aborted)
+      controller.abort(new Error("RUN_TERMINATED"));
     const code = cancelled
       ? controller.signal.reason instanceof Error
         ? controller.signal.reason.message
         : "RUN_CANCELLED"
-      : error instanceof Error
-        ? error.message.slice(0, 200)
-        : "RUN_FAILED";
-    await withUser(userId, async (client) => {
+      : persistenceFailure
+        ? "RUN_PERSISTENCE_FAILED"
+        : error instanceof Error
+          ? error.message.slice(0, 200)
+          : "RUN_FAILED";
+    const cancelledTasks = await withUser(userId, async (client) => {
       await client.query(
         "UPDATE runs SET status = $2, error_code = $3, finished_at = now() WHERE id = $1",
         [runId, status, code],
+      );
+      const tasks = await client.query(
+        "UPDATE subtasks SET status='cancelled', finished_at=now(), error_code=$2 WHERE run_id=$1 AND status IN ('queued','running') RETURNING id, agent_id AS \"agentId\", agent_name AS \"agentName\", task",
+        [runId, code],
       );
       await client.query(
         "UPDATE tool_call_audits SET status = 'cancelled', error_code = $2, finished_at = now() WHERE run_id = $1 AND status IN ('requested', 'running')",
         [runId, code],
       );
+      return tasks.rows;
     });
+    for (const task of cancelledTasks)
+      await emit({
+        type: "subtask.cancelled",
+        subtask: { ...task, status: "cancelled" },
+      });
     if (cancelled) await emit({ type: "run.cancelled", runId });
     else await emit({ type: "run.failed", runId, error: code });
   } finally {

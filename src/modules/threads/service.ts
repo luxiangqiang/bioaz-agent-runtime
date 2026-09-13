@@ -1,3 +1,4 @@
+import { loadRunHistory } from "../subtasks/repository.js";
 import { z } from "zod";
 import { withUser } from "../../database/index.js";
 import { AppError, notFound } from "../../shared/errors.js";
@@ -10,7 +11,7 @@ export async function createThread(userId: string, raw: unknown) {
   return withUser(userId, async (client) => {
     const agent = await client.query<{ id: string }>(
       `SELECT id
-         FROM agent_definitions WHERE id = $1 AND deleted_at IS NULL AND enabled FOR SHARE`,
+         FROM agent_definitions WHERE id = $1 AND deleted_at IS NULL AND enabled AND allow_direct_chat FOR SHARE`,
       [agentId],
     );
     if (!agent.rowCount) throw new AppError(409, "AGENT_NOT_AVAILABLE");
@@ -75,6 +76,7 @@ export async function getThread(userId: string, threadId: string) {
                        WHERE audit.user_id = m.user_id
                          AND audit.thread_id = m.thread_id
                          AND audit.run_id = m.run_id
+                         AND audit.subtask_id IS NULL
                     ),
                     '[]'::jsonb
                   )
@@ -85,14 +87,21 @@ export async function getThread(userId: string, threadId: string) {
         ORDER BY m.created_at, m.id`,
       [threadId],
     );
-    return { ...threadResult.rows[0], messages: messages.rows };
+    return {
+      ...threadResult.rows[0],
+      messages: messages.rows,
+      runs: await loadRunHistory(client, threadId),
+    };
   });
 }
 
 // 删除当前会话
 export async function deleteThread(userId: string, threadId: string) {
   return withUser(userId, async (client) => {
-    const result = await client.query("DELETE FROM threads WHERE id = $1 RETURNING id", [threadId]);
+    const result = await client.query(
+      "DELETE FROM threads WHERE id = $1 RETURNING id",
+      [threadId],
+    );
     if (!result.rowCount) notFound();
     return result.rows[0];
   });
@@ -102,14 +111,15 @@ export async function deleteThread(userId: string, threadId: string) {
 export async function loadThreadForRun(userId: string, threadId: string) {
   return withUser(userId, async (client) => {
     const thread = await client.query<{
-      id: string; agent_id: string;
-    }>(
-      `SELECT id, agent_id FROM threads WHERE id = $1`,
-      [threadId],
-    );
+      id: string;
+      agent_id: string;
+    }>(`SELECT id, agent_id FROM threads WHERE id = $1`, [threadId]);
     const row = thread.rows[0];
     if (!row) notFound();
-    const messages = await client.query<{ role: "user" | "assistant" | "tool"; content: { text?: string } }>(
+    const messages = await client.query<{
+      role: "user" | "assistant" | "tool";
+      content: { text?: string };
+    }>(
       `SELECT role, content FROM messages WHERE thread_id = $1 ORDER BY created_at DESC, id DESC LIMIT 50`,
       [threadId],
     );
