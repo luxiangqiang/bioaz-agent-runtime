@@ -1,4 +1,6 @@
 import express from "express";
+import { setTimeout as delay } from "node:timers/promises";
+import { z } from "zod";
 import helmet from "helmet";
 import { config } from "./config/index.js";
 import {
@@ -12,7 +14,13 @@ import {
   listAvailableAgents,
   updateAgent,
 } from "./modules/agents/service.js";
-import { cancelRun, runThread, type RunEvent } from "./modules/runs/service.js";
+import {
+  cancelRun,
+  submitRun,
+  backgroundReady,
+} from "./modules/runs/service.js";
+import { getRunSnapshot, readRunEvents } from "./modules/runs/events.js";
+import { isActiveRun } from "./shared/run-status.js";
 import {
   deleteSkill,
   createSkill,
@@ -25,14 +33,7 @@ import {
   getThread,
   listThreads,
 } from "./modules/threads/service.js";
-import { runRequestSchema } from "./shared/contracts.js";
 import { errorMiddleware } from "./shared/errors.js";
-
-// SSE 流式发送事件
-function sendEvent(response: express.Response, event: RunEvent) {
-  if (response.destroyed || response.writableEnded) return;
-  response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
-}
 
 // 装配 Runtime 的通用中间件、健康检查、用户接口和管理员接口。
 export function createApp(): express.Express {
@@ -49,6 +50,10 @@ export function createApp(): express.Express {
     try {
       const { runtimePool } = await import("./database/index.js");
       await runtimePool.query("SELECT 1");
+      if (!backgroundReady()) {
+        res.status(503).json({ status: "unavailable" });
+        return;
+      }
       res.json({ status: "ready" });
     } catch (error) {
       next(error);
@@ -94,44 +99,91 @@ export function createApp(): express.Express {
     }
   });
 
-  // 在指定会话中执行一次 Agent Run，并通过 SSE 实时返回文本、工具调用和终态事件。
+  // 接收和执行分离；浏览器连接关闭不会向后台 Run 传播取消。
   app.post("/v1/threads/:id/runs", async (req, res, next) => {
     try {
-      runRequestSchema.parse(req.body);
+      res
+        .status(202)
+        .json(await submitRun(req.identity!.userId, req.params.id, req.body));
     } catch (error) {
-      return next(error);
-    }
-    res.status(200);
-    res.setHeader("content-type", "text/event-stream; charset=utf-8");
-    res.setHeader("cache-control", "no-cache, no-transform");
-    res.setHeader("connection", "keep-alive");
-    res.flushHeaders();
-    const connection = new AbortController();
-    res.on("close", () => {
-      if (!res.writableEnded)
-        connection.abort(new Error("CLIENT_DISCONNECTED"));
-    });
-    try {
-      await runThread(
-        req.identity!.userId,
-        req.params.id,
-        req.body,
-        (event) => sendEvent(res, event),
-        connection.signal,
-      );
-      if (!res.writableEnded) res.end();
-    } catch (error) {
-      if (!res.headersSent) return next(error);
-      sendEvent(res, {
-        type: "run.failed",
-        runId: "",
-        error: error instanceof Error ? error.message : "RUN_FAILED",
-      });
-      res.end();
+      next(error);
     }
   });
 
-  // 取消当前用户的 Run；只能直接中止本 Runtime 进程中仍活跃的执行。
+  // 返回带一致游标的安全快照，禁止通过 Run ID 读取其他用户的数据。
+  app.get("/v1/runs/:id", async (req, res, next) => {
+    try {
+      res.json(
+        await getRunSnapshot(
+          req.identity!.userId,
+          z.string().uuid().parse(req.params.id),
+        ),
+      );
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  // 数据库事件日志是重放权威；慢消费者只断开自己的订阅，不阻塞执行器。
+  app.get("/v1/runs/:id/events", async (req, res, next) => {
+    const connection = new AbortController();
+    const close = () => connection.abort();
+    res.on("close", close);
+    try {
+      const id = z.string().uuid().parse(req.params.id);
+      let cursor = z.coerce
+        .number()
+        .int()
+        .min(0)
+        .max(2147483647)
+        .parse(req.query.after ?? 0);
+      let batch = await readRunEvents(req.identity!.userId, id, cursor);
+      res.status(200).set({
+        "content-type": "text/event-stream",
+        "cache-control": "no-cache, no-transform",
+        connection: "keep-alive",
+        "x-accel-buffering": "no",
+      });
+      res.flushHeaders();
+      let heartbeatAt = Date.now();
+      while (!connection.signal.aborted) {
+        for (const event of batch.events) {
+          if (
+            !res.write(
+              `id: ${event.seq}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`,
+            )
+          ) {
+            res.destroy();
+            return;
+          }
+          cursor = event.seq;
+        }
+        if (!isActiveRun(batch.status) && cursor >= batch.cursor) {
+          res.end();
+          return;
+        }
+        if (Date.now() - heartbeatAt >= 15000) {
+          if (!res.write(": heartbeat\n\n")) {
+            res.destroy();
+            return;
+          }
+          heartbeatAt = Date.now();
+        }
+        if (cursor >= batch.cursor)
+          await delay(250, undefined, { signal: connection.signal });
+        batch = await readRunEvents(req.identity!.userId, id, cursor);
+      }
+    } catch (error) {
+      if (!connection.signal.aborted) {
+        if (res.headersSent) res.destroy();
+        else next(error);
+      }
+    } finally {
+      res.removeListener("close", close);
+    }
+  });
+
+  // 取消当前用户的 Run；同时支持排队任务和正在执行的任务。
   app.post("/v1/runs/:id/cancel", async (req, res, next) => {
     try {
       res.json(await cancelRun(req.identity!.userId, req.params.id));

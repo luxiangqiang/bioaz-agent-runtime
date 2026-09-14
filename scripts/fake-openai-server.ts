@@ -133,6 +133,39 @@ const server = http.createServer((request, response) => {
     console.log(
       `Fake model request stream=${String(body.stream)} roles=${body.messages?.map((message) => message.role).join(",") ?? "none"}`,
     );
+    // 后台恢复验收使用持续文本流，便于在真实浏览器中制造离线和重连。
+    if (
+      body.stream &&
+      JSON.stringify(
+        body.messages?.filter((message) => message.role === "user").at(-1)
+          ?.content,
+      ).includes("BACKGROUND_STREAM_PROBE")
+    ) {
+      response.writeHead(200, {
+        "content-type": "text/event-stream",
+        "cache-control": "no-cache",
+      });
+      let sequence = 0;
+      const send = () => {
+        sequence++;
+        const content =
+          sequence <= 16 ? `后台片段${sequence} ` : "后台测试完成。";
+        response.write(
+          `data: ${JSON.stringify({ id: "background-probe", object: "chat.completion.chunk", created: 0, model: "test-model", choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: null }] })}\n\n`,
+        );
+        if (sequence === 17) {
+          clearInterval(timer);
+          response.write(
+            `data: ${JSON.stringify({ id: "background-probe", object: "chat.completion.chunk", created: 0, model: "test-model", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`,
+          );
+          response.end("data: [DONE]\n\n");
+        }
+      };
+      const timer = setInterval(send, 750);
+      response.on("close", () => clearInterval(timer));
+      send();
+      return;
+    }
     const respond = () => {
       if (response.destroyed) return;
       const next = completion(body);

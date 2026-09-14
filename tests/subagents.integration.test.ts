@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { afterAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { DeepAgentExecutionEvent } from "../src/modules/execution/deep-agent-runner.js";
 
 const mocks = vi.hoisted(() => ({ execute: vi.fn() }));
@@ -8,6 +8,11 @@ vi.mock("../src/config/index.js", () => ({
     DATABASE_URL:
       process.env.RUNTIME_DATABASE_TEST_URL ??
       "postgres://unused:unused@localhost/unused",
+    RUN_MAX_CONCURRENCY: 10,
+    USER_RUN_MAX_CONCURRENCY: 2,
+    RUN_MAX_QUEUED: 20,
+    USER_RUN_MAX_QUEUED: 2,
+    RUN_QUEUE_TIMEOUT_MS: 1800000,
     allowedModels: ["test-model"],
     RUN_TIMEOUT_MS: 10_000,
     SUBAGENT_RUN_TIMEOUT_MS: 10_000,
@@ -25,7 +30,11 @@ import {
   listAvailableAgents,
 } from "../src/modules/agents/service.js";
 import { createThread, getThread } from "../src/modules/threads/service.js";
-import { runThread, type RunEvent } from "../src/modules/runs/service.js";
+import { runThread, type RunEvent } from "./run-helper.js";
+import {
+  startBackgroundRuntime,
+  stopBackgroundRuntime,
+} from "../src/modules/runs/service.js";
 
 const suite = process.env.RUNTIME_DATABASE_TEST_URL ? describe : describe.skip;
 suite("子 Agent 配置、执行历史与 RLS", () => {
@@ -42,7 +51,11 @@ suite("子 Agent 配置、执行历史与 RLS", () => {
     ids.push(value.id);
     return value;
   }
+  beforeAll(async () => {
+    await startBackgroundRuntime(() => undefined);
+  });
   afterAll(async () => {
+    await stopBackgroundRuntime();
     await transaction(async (client) => {
       await client.query("SELECT set_config('app.maintenance','on',true)");
       await client.query("DELETE FROM threads WHERE agent_id=ANY($1::uuid[])", [
@@ -225,7 +238,7 @@ suite("子 Agent 配置、执行历史与 RLS", () => {
       ),
     ).rejects.toMatchObject({ code: "23503" });
   });
-  it("断线取消已排队子任务，保存终态并发送子任务取消事件", async () => {
+  it("用户取消取消已排队子任务，保存终态并发送子任务取消事件", async () => {
     const child = await agent();
     const parent = await agent({ subagentIds: [child.id] });
     const thread = await createThread(user, { agentId: parent.id });
@@ -248,7 +261,7 @@ suite("子 Agent 配置、执行历史与 RLS", () => {
               status: "queued",
             },
           });
-          controller.abort(new Error("CLIENT_DISCONNECTED"));
+          controller.abort(new Error("RUN_CANCELLED"));
           throw controller.signal.reason;
         })(),
     );

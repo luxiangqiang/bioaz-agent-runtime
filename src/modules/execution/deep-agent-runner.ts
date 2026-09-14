@@ -1,5 +1,6 @@
 import { MultiServerMCPClient } from "@langchain/mcp-adapters";
 import { ChatOpenAI } from "@langchain/openai";
+import { modelFetch } from "./model-limiter.js";
 import { createDeepAgent } from "deepagents";
 import {
   delegationMiddleware,
@@ -241,7 +242,7 @@ export async function* executeDeepAgent(input: {
       model: input.agent.modelId,
       temperature: 0,
       streaming: true,
-      configuration: { baseURL: settings.OPENAI_BASE_URL },
+      configuration: { baseURL: settings.OPENAI_BASE_URL, fetch: modelFetch },
     });
     // 监控所有工具调用错误，权限/绑定错误直接中止 Run
     const bindingGuard = createMiddleware({

@@ -1,11 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { DeepAgentExecutionEvent } from "../execution/deep-agent-runner.js";
-import { runThread, type RunEvent } from "./service.js";
+import { executePreparedRun } from "./executor.js";
+import type { RunEvent } from "./events.js";
+import type { AgentRuntimeConfig } from "../agents/service.js";
 
 const mocks = vi.hoisted(() => ({
   query: vi.fn(),
   execute: vi.fn(),
   configuration: vi.fn(),
+  persist: vi.fn(),
 }));
 vi.mock("../../config/index.js", () => ({
   config: () => ({ RUN_TIMEOUT_MS: 10_000, SUBAGENT_RUN_TIMEOUT_MS: 60_000 }),
@@ -16,9 +19,7 @@ vi.mock("../../database/index.js", () => ({
     operation: (client: { query: typeof mocks.query }) => unknown,
   ) => operation({ query: mocks.query }),
 }));
-vi.mock("../agents/service.js", () => ({
-  loadAgentConfiguration: mocks.configuration,
-}));
+vi.mock("./events.js", () => ({ appendEvent: mocks.persist }));
 vi.mock("../threads/service.js", () => ({
   loadThreadForRun: vi
     .fn()
@@ -38,8 +39,15 @@ function execution(items: DeepAgentExecutionEvent[]) {
 describe("工具 SSE 生命周期", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mocks.query.mockResolvedValue({ rows: [] });
-    mocks.configuration.mockResolvedValue({});
+    mocks.query.mockImplementation(
+      async (sql: string, values: unknown[] = []) => {
+        if (sql.includes("FROM agent_definitions"))
+          return { rowCount: (values[0] as unknown[]).length, rows: [] };
+        if (sql.includes("UPDATE subtasks")) return { rowCount: 0, rows: [] };
+        return { rowCount: 1, rows: [{ status: "running" }] };
+      },
+    );
+    mocks.configuration.mockResolvedValue({ agentId: "agent" });
   });
 
   it("发送选择、开始和安全结果，并让失败工具不暴露内部错误", async () => {
@@ -89,16 +97,21 @@ describe("工具 SSE 生命周期", () => {
       ]),
     );
 
-    await runThread(
-      "user",
-      "thread",
-      {
-        message: "查询时间",
-        client_message_id: "86d27f36-af77-4a52-9857-0142404c87ee",
-      },
-      (event) => {
+    mocks.persist.mockImplementation(
+      async (_client, _user, _id, event: RunEvent) => {
         events.push(event);
+        return events.length;
       },
+    );
+    await executePreparedRun(
+      {
+        userId: "user",
+        threadId: "thread",
+        runId: "run",
+        agent: (await mocks.configuration()) as AgentRuntimeConfig,
+      },
+      new AbortController().signal,
+      vi.fn(),
     );
 
     expect(events.map((event) => event.type)).toEqual([
@@ -136,7 +149,10 @@ describe("工具 SSE 生命周期", () => {
   it("有子 Agent 的 Run 使用独立总时限，超时取消且不误用普通 Run 的时限", async () => {
     vi.useFakeTimers();
     try {
-      mocks.configuration.mockResolvedValue({ subagents: [{}] });
+      mocks.configuration.mockResolvedValue({
+        agentId: "agent",
+        subagents: [{ agentId: "child" }],
+      });
       mocks.execute.mockImplementation(({ signal }: { signal: AbortSignal }) =>
         (async function* () {
           yield* [];
@@ -147,22 +163,30 @@ describe("工具 SSE 生命周期", () => {
         })(),
       );
       const events: RunEvent[] = [];
-      const pending = runThread(
-        "user",
-        "thread",
-        {
-          message: "long task",
-          client_message_id: "86d27f36-af77-4a52-9857-0142404c87ee",
-        },
-        (event) => {
+      mocks.persist.mockImplementation(
+        async (_client, _user, _id, event: RunEvent) => {
           events.push(event);
+          return events.length;
         },
+      );
+      const pending = executePreparedRun(
+        {
+          userId: "user",
+          threadId: "thread",
+          runId: "run",
+          agent: (await mocks.configuration()) as AgentRuntimeConfig,
+        },
+        new AbortController().signal,
+        vi.fn(),
       );
       await vi.advanceTimersByTimeAsync(10_001);
       expect(events.at(-1)?.type).toBe("run.started");
       await vi.advanceTimersByTimeAsync(50_000);
       await pending;
-      expect(events.at(-1)?.type).toBe("run.cancelled");
+      expect(events.at(-1)).toMatchObject({
+        type: "run.failed",
+        error: "RUN_TIMEOUT",
+      });
     } finally {
       vi.useRealTimers();
     }

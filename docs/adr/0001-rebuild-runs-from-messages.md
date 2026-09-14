@@ -12,4 +12,6 @@ Runtime reconstructs each Deep Agent invocation from the current User's recent R
 
 ## Consequences
 
-PostgreSQL remains the only durable conversation authority. In-progress Runs are cancelled rather than resumed after process failure, and long histories will later need an explicit summarization policy.
+PostgreSQL remains the only durable conversation authority. Browser disconnection does not cancel accepted Runs. On restart, all previous queued/running Runs are marked failed with RUNTIME_INTERRUPTED rather than resumed; saved drafts and events remain readable, and long histories will later need an explicit summarization policy.
+
+See [background execution ADR](../../../bioaz-agent-web/docs/adr/0008-background-run-execution.md) for scheduling, replay, and restart boundaries.

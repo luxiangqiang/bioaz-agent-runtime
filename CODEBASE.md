@@ -1,6 +1,6 @@
 # BioAZ Agent Runtime 技术架构与协作开发指南
 
-> 面向 Runtime、工具集成和平台联调开发者。依据 2026-09-09 当前工作区源码、SQL 迁移、已安装 SDK 和测试编写；不是线上部署验收报告。
+> 面向 Runtime、工具集成和平台联调开发者。后台执行相关章节依据 2026-09-14 工作区源码、SQL 迁移、已安装 SDK 和测试更新；不是线上部署验收报告。
 > 本文中的代码路径均相对本仓库根目录。配套阅读：[Web 技术架构](../bioaz-agent-web/CODEBASE.md)、[统一术语](../bioaz-agent-web/CONTEXT.md)。
 
 维护约定见 [AGENTS.md](./AGENTS.md)：每次功能开发、修复或重构都检查本文；影响跨服务行为时同时检查两份架构文档，在同一任务中完成必要更新，并报告验证情况。
@@ -44,7 +44,7 @@ Web 侧的 [MCP](../bioaz-agent-web/src/lib/services/tools/mcp.ts) 负责工具�
 
 Runtime 不负责浏览器登录、密码、User 管理和工具实现代码，不直接访问 `web_db`。它接受 Web 的可信身份头，使用自身数据库保存业务配置和用户内容；调用工具时，再把 Run 的 scope 发送给 Web MCP。
 
-当前是一个 Express 进程内的模块化服务，尚未拆成队列、Worker、调度器或工作流服务。`modules/runs/service.ts` 控制生命周期，Deep Agents 负责模型和工具循环；是否允许使用某个 Agent、用户能读哪些会话、结果何时落库由平台代码与 SQL 决定。
+当前是一个 Express 进程内的模块化服务：`runs/service.ts` 接收任务与管理实例，`scheduler.ts` 公平调度，`executor.ts` 执行并持久化，`events.ts` 提供快照和重放。没有独立 Worker 或 Redis。Deep Agents 负责模型和工具循环；是否允许使用某个 Agent、用户能读哪些会话、结果何时落库由平台代码与 SQL 决定。
 
 ## 2. 技术栈、模块与启动顺序
 
@@ -69,14 +69,14 @@ Runtime 不负责浏览器登录、密码、User 管理和工具实现代码，�
 | 文件                                                                                       | 关键符号                                                        | 责任                                        |
 | ------------------------------------------------------------------------------------------ | --------------------------------------------------------------- | ------------------------------------------- |
 | [src/server.ts](./src/server.ts)                                                           | 进程入口、`shutdown`                                            | dotenv、监听、关闭连接池 |
-| [src/app.ts](./src/app.ts)                                                                 | `createApp`, `sendEvent`                                        | 路由装配、请求解析、权限链、SSE 输出        |
+| [src/app.ts](./src/app.ts)                                                                 | `createApp`                                        | 路由装配、请求解析、权限链、SSE 输出        |
 | [src/config/index.ts](./src/config/index.ts)                                               | `config`                                                        | 环境变量校验和进程内配置缓存                |
 | [src/database/index.ts](./src/database/index.ts)                                           | `query`, `transaction`, `withUser`                              | 连接池、事务和 RLS 上下文                   |
 | [src/http/internal-network.ts](./src/http/internal-network.ts)                             | `internalIdentityMiddleware`, `adminOnly`, `internalMcpHeaders` | 接收 Web 身份，生成 MCP 请求头      |
 | [src/modules/agents/service.ts](./src/modules/agents/service.ts)                           | `createAgent`, `updateAgent`, `loadAgentConfiguration`       | 当前配置、事务绑定、运行快照与状态校验        |
 | [src/modules/skills/service.ts](./src/modules/skills/service.ts)                           | `createSkill`, `updateSkill`, `deleteSkill`                                                  | 文本 Skill 当前内容与软删除                 |
 | [src/modules/threads/service.ts](./src/modules/threads/service.ts)                         | `createThread`, `getThread`, `loadThreadForRun`, `deleteThread` | 按用户读取与写入会话                        |
-| [src/modules/runs/service.ts](./src/modules/runs/service.ts)                               | `runThread`, `cancelRun`, `RunEvent`                            | 并发控制、持久化、审计、取消、事件          |
+| [src/modules/runs/service.ts](./src/modules/runs/service.ts)                               | `submitRun`, `cancelRun`, `startBackgroundRuntime`                            | 并发控制、持久化、审计、取消、事件          |
 | [src/modules/execution/deep-agent-runner.ts](./src/modules/execution/deep-agent-runner.ts) | `executeDeepAgent`, `DeepAgentExecutionEvent`                  | 装配模型与 MCP，将单一 stream 投影为平台事件 |
 | [src/modules/execution/tool-display.ts](./src/modules/execution/tool-display.ts)           | `extractToolDisplay`                                          | 校验 MCP 提供的安全工具展示结果             |
 | [src/modules/subtasks/delegation.ts](./src/modules/subtasks/delegation.ts) | `SubtaskQueue`, `delegationMiddleware` | 单层委派、可取消队列与独立执行适配 |
@@ -90,13 +90,13 @@ Runtime 不负责浏览器登录、密码、User 管理和工具实现代码，�
 
 ### 2.3 启动顺序
 
-1. `server.ts` 加载 `dotenv/config`。
-2. `config()` 用 Zod 校验配置，创建最大 15 个连接的 PostgreSQL Pool。
-3. `createApp()` 装配 Helmet、1 MB JSON body 限制、健康路由、身份中间件和业务路由。
-4. 监听 `HOST:PORT`，默认 `127.0.0.1:4000`。
-5. SIGINT/SIGTERM 调用 `server.close()` 和 `runtimePool.end()`。
+1. `server.ts` 加载环境变量，建立最大 15 个连接的 PostgreSQL Pool；获取连接最多等待 5 秒，单条 SQL 最多执行 10 秒。
+2. `startBackgroundRuntime()` 用独立数据库连接持有会话级 advisory lock，第二个执行实例启动失败。持锁连接每 2 秒探测一次，连接或查询失败会停止接收和执行。
+3. 在启动维护事务中，将全部遗留 queued/running Run 改为 failed / RUNTIME_INTERRUPTED，收尾未结束子任务和工具，保留草稿并写入终态事件。
+4. 创建单实例调度器后才监听 HTTP。`/readyz` 同时检查数据库与后台调度健康；`/healthz` 仅表示进程存活。
+5. SIGINT/SIGTERM 停止接收、中断排队和运行任务、等待收尾，再释放实例锁和连接池；15 秒内不能完成则退出进程，遗留记录由下一次启动清理。
 
-`/healthz` 返回进程存活，`/readyz` 只执行 `SELECT 1`。它们不检查迁移版本、工具目录、模型连通性，也不证明整个对话链路可用。启动不自动迁移或 seed。
+启动不自动迁移或 seed，必须先应用追加迁移。就绪检查不代表模型供应商、业务工具或真实吞吐量已通过验收。
 
 ## 3. 核心对象和实时配置
 
@@ -118,30 +118,23 @@ Skill 保存直接写 `content`。删除 Agent/Skill 采用软删除并设置 en
 
 ## 5. 一次 Run 的完整执行链
 
-### 5.1 执行前：确定配置与占用会话
+### 5.1 接收：固定配置并保存任务
 
-入口是 `POST /v1/threads/:id/runs` → [runThread()](./src/modules/runs/service.ts)。
+入口为 `POST /v1/threads/:id/runs` → [submitRun](./src/modules/runs/service.ts)，成功返回 **202 `{ id, status }`**。接收完成后浏览器断开、退出登录或切换会话不会取消任务。
 
-1. 校验只包含 message 与 client_message_id 的请求，按当前用户 RLS 读取 Thread。
-2. 在 `withUser` 事务中插入 running Run，取得单会话运行权。
-3. 使用同一 client 的一条 SQL 读取主 Agent、直接子 Agent、各自 Skill 和关系，固定为本次 Run 配置；不递归读取子 Agent 下级关系。
-4. 配置业务校验失败时暂存 AppError，仍提交 Run、用户 Message、标题更新；基础设施或 SQL 错误则回滚。
-5. 注册取消与超时，发送 run.started；配置错误进入统一 failed 收尾，不调用模型。成功则加载历史并执行。
+接收临界区串行执行幂等检查、Thread 行锁、活动 Run 检查、容量检查、配置读取和落库。同一事务保存 queued Run、用户 Message、会话标题与 run.queued 事件；提交后才交给调度器。满额或无权访问不留下消息或任务。
 
-绑定失败的 Run 和用户消息可持久化追踪，重复 client_message_id 仍拒绝。普通用户不可见的 Thread、请求格式错误或并发占用失败发生在 Run 建立前，不产生新的执行记录。
+入队时固定主 Agent、直接子 Agent、模型、Prompt、Skills 和工具关系，在内存中保留至任务结束。出队只复查这些 Agent 是否仍启用、未删除；失效则任务失败。普通配置编辑不替换提交快照，业务工具仍在实际调用边界复查。配置业务校验失败的输入保留为可追踪的 failed Run，不调用模型。
 
-### 5.2 并发和幂等靠什么保证
+### 5.2 全局、用户、模型配额与幂等
 
-SQL 中有两层唯一性：
+[RunScheduler](./src/modules/runs/scheduler.ts) 默认全局运行 10、每用户运行 2，全局排队 20、每用户排队 2。根 Run 占运行名额直到执行与收尾完成；可以直接启动时不占排队容量。用户间公平轮转，同一用户内部 FIFO，达到用户运行上限时允许其他用户先开始。
 
-| 约束                                               | 保证                                   | 对调用者的实际表现   |
-| -------------------------------------------------- | -------------------------------------- | -------------------- |
-| `UNIQUE(user_id, thread_id, client_message_id)`    | 同一用户、会话、输入键只能保存一个 Run | 重复提交被拒绝       |
-| `one_active_run_per_thread`，仅覆盖 queued/running | 同一会话最多一个活动 Run               | 第二个并发请求被拒绝 |
+相同 user/thread/client_message_id 和消息返回原 Run；相同键配不同消息报 RUN_IDEMPOTENCY_CONFLICT。同一会话另一活动任务报 RUN_ALREADY_EXISTS，数据库唯一索引继续提供最终保护。满队列报 HTTP 429 / RUN_QUEUE_FULL。
 
-`runThread()` 把插入事务中的 `23505` 映射为 `RUN_ALREADY_EXISTS`，因此当前错误码不区分“重复幂等键”和“另一个 Run 正在运行”。它不返回已有 Run 结果，也不自动重放已有 SSE。
+根任务排队最长 30 分钟，超时为 failed / RUN_QUEUE_TIMEOUT；开始执行后普通任务最多 2 分钟、含子 Agent 最多 10 分钟，等待模型名额、内部子任务等待和汇总均计入执行时限。
 
-根 Run 的数据库列支持 queued，但当前仍直接创建 running。子任务另有 Run 内 FIFO 等待队列，不是持久任务调度器。
+[model-limiter.ts](./src/modules/execution/model-limiter.ts) 在共用 HTTP fetch 入口限制主、子 Agent 及使用该模型入口的内部请求，默认全局 10。名额从发请求持有到响应体结束、失败或取消，不能在响应头到达时释放。模型等待者可取消，重试也经过同一入口；工具执行不占模型请求名额。这不代替供应商 RPM/TPM 额度，也不覆盖其他应用共用 API Key 的消耗。
 
 ### 5.3 执行中：历史、工具和事件
 
@@ -151,20 +144,22 @@ SQL 中有两层唯一性：
 
 - `updates` 中完整的模型 ToolCall → `tool.requested`，表示模型已经决定调用哪个工具并携带完整参数；Runtime 此时创建 requested 审计。
 - `tools` 的 start/end/error → `tool.started` / `tool.completed` / `tool.failed`，依次推进审计。原始参数、结果、错误只写审计，不进入 SSE。
-- `messages` 中 AI 文本片段 → `message.delta`，不会逐 token 写数据库；不投影模型内部 reasoning。
+- `messages` 中 AI 文本片段 → `message.delta`，最多缓冲 100ms 或 8192 字符后合并写入草稿和事件；非文本事件先刷出前面的文本，不投影模型内部 reasoning。
 - 最后一个 `values` 快照 → `execution.completed`，其最后一条有效 AI 文本是唯一持久化的最终回答。
 
-SDK 正常提供模型 tool call ID 时，四种 stream 事件按该 ID 关联；缺失时执行器用工具名队列和 Run 内 fallback ID 兜底。`runThread()` 再为这个 Run 内 ID 分配平台审计 UUID。SSE 中 `toolCallId` 始终是平台审计 ID，不是 SDK callback ID 或模型 ID；排查时应沿 `tool_call_audits.run_id` 关联 Run。
+SDK 正常提供模型 tool call ID 时，四种 stream 事件按该 ID 关联；缺失时执行器用工具名队列和 Run 内 fallback ID 兜底。后台执行器再为这个 Run 内 ID 分配平台审计 UUID。SSE 中 `toolCallId` 始终是平台审计 ID，不是 SDK callback ID 或模型 ID；排查时应沿 `tool_call_audits.run_id` 关联 Run。
 
 完成事件可额外携带 `displayName` 与 `result`。它们不是从原始结果自动截取，而是 Web 工具实现通过 MCP `_meta.bioaz` 生成的白名单展示数据，Runtime 经过长度和结构校验后才持久化到 `display_name`、`display_result` 并投影到 SSE。没有有效展示数据时仍完成调用，但页面只显示名称和状态。
 
-### 5.4 收尾：数据库先完成，再通知前端
+### 5.4 进度与终态的事务边界
 
-执行成功后，在同一用户事务内插入最终 assistant Message、将 Run 改为 completed、更新 Thread 时间，然后发出 `run.completed`。后续 `getThread()` 读取完整历史时，会按 Message 与 Tool Audit 共同的 `run_id` 返回安全投影 `toolCalls: [{ id, name, displayName, status, result }]`；历史 requested/running 审计映射为 interrupted，表示进程中断后终态未知。
+[executor.ts](./src/modules/runs/executor.ts) 串行处理主子事件。每个事件的工具审计／子任务投影、Run 草稿或状态与 run_events 记录共用一个短事务，Run 行锁与单调 event_seq 保证顺序。HTTP 订阅读取已提交日志，不参与执行控制，也不持有执行事务。
 
-失败或被中止时，先停止后续执行，更新 Run 的终态和错误码；排队/运行中的子任务与未结束的工具审计改为 cancelled，已完成结果保留。用户已提交的 Message 保留，部分 assistant token 不持久化。随后发出 `run.failed` 或 `run.cancelled`，finally 清理定时器、断线监听和 activeRuns。
+成功时同一事务写最终 assistant Message、completed Run、会话更新时间和带最终 text 的 run.completed。最终回答以执行器最后 values 状态为准，替换过程草稿，避免流片段拼接与最终答案不一致。
 
-模型调用期间没有一直占用一个数据库事务；开始、每个工具审计和最终收尾分别使用短事务。这样不会为了等待模型而长期持有同一事务，但也意味着执行及其多个审计写入不是全局原子操作。
+失败或取消时保留已持久化草稿、用户消息和已完成结果；未结束子任务与工具收尾为 cancelled，并在同一事务写根终态。只有显式用户取消使用 Run cancelled；超时、中断和执行失败使用 failed 及稳定原因。页面将草稿标为未完成，不能将其当成权威最终 Message。
+
+数据库失败会停止全局调度并中止其他执行；若连终态也无法保存，下一次启动负责收敛遗留状态。模型和工具的外部副作用不属于数据库事务，取消不会撤销已发生的业务操作。
 
 ### 5.5 子 Agent 委派
 
@@ -187,11 +182,11 @@ flowchart LR
   M --> A[主 Agent 最终回答]
 ```
 
-并发默认 `SUBAGENT_MAX_CONCURRENCY=3`；有子 Agent 的根 Run 使用 `SUBAGENT_RUN_TIMEOUT_MS=600000`，包括排队、执行及汇总。普通 Run 继续使用 RUN_TIMEOUT_MS，每个执行实例保留 MAX_AGENT_STEPS。用户取消、断线或超时向全部子任务传播；排队者不再启动，迟到结果不能改写终态。已发出的外部业务副作用不会自动撤销。
+并发默认 `SUBAGENT_MAX_CONCURRENCY=3`；有子 Agent 的根 Run 使用 `SUBAGENT_RUN_TIMEOUT_MS=600000`，包括 Run 开始后的模型等待、子任务等待、执行及汇总；根任务排队独立计时。普通 Run 继续使用 RUN_TIMEOUT_MS，每个执行实例保留 MAX_AGENT_STEPS。用户取消、执行超时或服务中断向全部子任务传播；排队者不再启动，迟到结果不能改写终态。已发出的外部业务副作用不会自动撤销。
 
 普通子任务失败返回 `SUBTASK_EXECUTION_FAILED` 给主 Agent，自行判断补派或说明信息不足，平台不自动重试业务操作。配置/工具授权错误和子任务事件持久化错误中止整个 Run。配置启动时失效分别报 `AGENT_DIRECT_CHAT_DISABLED`、`AGENT_SUBAGENT_BINDING_INVALID`；业务 Tool 继续在 MCP 执行边界复查。
 
-主子事件由 runThread 的串行出口按“先落库、后 SSE”处理。工具 ID 加子任务实例前缀，审计额外保存 subtask_id。子任务普通文本不投影主回答，task 自身不重复显示成普通工具。子任务完成表示执行结束，不证明业务结论正确。
+主子事件由后台执行器的串行出口按“先落库、后 SSE”处理。工具 ID 加子任务实例前缀，审计额外保存 subtask_id。子任务普通文本不投影主回答，task 自身不重复显示成普通工具。子任务完成表示执行结束，不证明业务结论正确。
 
 ## 6. Deep Agents、模型和 MCP 的装配
 
@@ -223,7 +218,7 @@ SDK 的临时文件/工作状态存在本次调用内，不等于读写服务器
 
 持久化权威是 Runtime 的 Messages。下一轮重新装配时只回放最近 user/assistant 文本，不回放完整工具交互图，也没有恢复上次 LangGraph checkpoint。
 
-`messages` stream 会发送调用期间的 AI 文本片段，最终保存的却是最后一个 `values` 状态里的最后一条有效 AI 文本。多次模型输出或 SDK 内部流程可能使浏览器看到的流片段与最终入库文本不完全相同，不能把所有 delta 拼接当成权威历史。
+`messages` stream 会发送调用期间的 AI 文本片段，最终保存的却是最后一个 `values` 状态里的最后一条有效 AI 文本。多次模型输出或 SDK 内部流程可能使过程片段与最终入库文本不同；完成事件携带权威最终文本，页面用它替换草稿。
 
 `tools` stream 按名称记录，并未过滤成“仅 Web 注册工具”；加入或启用 SDK 内置工具后，审计中可能出现对应名称。审计 status 表示 SDK 工具生命周期的完成或失败，不自动等价于工具所代表的业务操作成功。当前没有计费、token 用量或自定义 LangSmith trace URL 入库逻辑。
 
@@ -241,6 +236,7 @@ erDiagram
   threads ||--o{ messages : contains
   runs ||--o{ messages : groups
   runs ||--o{ tool_call_audits : records
+  runs ||--o{ run_events : replays
 ```
 
 `agent_definitions` 保存 system_prompt、model_id、enabled、deleted_at；`skill_definitions` 保存 content、enabled、deleted_at。关系表保留 position；agent_skills 对本地 Skill 有外键，agent_tools.tool_key 没有跨库外键。
@@ -277,6 +273,8 @@ Thread、Message、Run、Tool Audit 和 Subtask 用户数据表都启用并 FORC
 这是受信代码必须遵守的访问约定，不能抵抗拿到 owner 凭证后主动修改表或策略的主体。集成测试、维护迁移可以使用该标志；新业务路由不要借它绕过用户隔离。
 
 ### 7.4 迁移历史与永久删除
+
+后台执行使用追加迁移 `0010_background_runs.sql`：为 runs 增加 draft_text/event_seq，创建带 RLS 与级联外键的 run_events，并从既有成功消息补齐展示草稿，不清空业务数据。升级时停止接收新任务、完成或终止在途工作，运行 Runtime 迁移，再同步更新两端协议。Web 本次无需数据库迁移。
 
 [0009_subagent_delegation.sql](./db/migrations/0009_subagent_delegation.sql) 只追加 allow_direct_chat、agent_subagents、subtasks、工具审计 subtask_id 及约束。子任务使用 FORCE RLS，随所属 Run/Thread 删除级联清理；不会清理既有数据。新库执行全量迁移；已有库由迁移器跳过已应用文件，仅追加 0009。以下清空数据的说明仅属于历史 0007，不是本次升级步骤。
 
@@ -317,17 +315,19 @@ Runtime Origin 由 `http://${HOST}:${PORT}` 拼接。HOST=0.0.0.0 时生成的 O
 | 方法 / 路径                   | 请求或响应                 | 说明                             |
 | ----------------------------- | -------------------------- | -------------------------------- |
 | `GET /healthz`                | `{ status: "ok" }`         | 不经过 /v1 身份链                |
-| `GET /readyz`                 | `{ status: "ready" }`      | 只探测数据库连接                 |
+| `GET /readyz`                 | `{ status: "ready" }`      | 数据库与后台调度健康                 |
 | `GET /v1/agents`              | `{ items: [...] }`         | 全局启用且未删除 Agent           |
 | `POST /v1/threads`            | `{ agentId }` → 201 Thread | 固定 Agent 身份             |
 | `GET /v1/threads`             | `{ items: [...] }`         | 当前用户会话，按 updated_at 倒序 |
 | `GET /v1/threads/:id`         | Thread + messages          | 完整消息；助手消息含历史 toolCalls |
 | `DELETE /v1/threads/:id`      | `{ id }`                   | 当前用户永久删除                 |
-| `POST /v1/threads/:id/runs`   | 严格 Run body → SSE        | 处理一次输入                     |
+| `POST /v1/threads/:id/runs`   | 严格 Run body → 202 JSON        | 处理一次输入                     |
+| `GET /v1/runs/:id` | 状态、text、cursor、toolCalls、subtasks | 当前用户的一致快照 |
+| `GET /v1/runs/:id/events?after=N` | 带 seq 的 SSE | 重放 N 之后的事件并继续订阅 |
 | `POST /v1/runs/:id/cancel`    | `{ id, status }`           | 发取消信号或返回已有终态         |
 | `GET /v1/capabilities/models` | `{ items: string[] }`      | 配置中的精确模型 allowlist       |
 
-当前没有分页参数、Run 查询/列表 API、审计查询 API、Thread 改名/换绑 API。列表数据量增长时，应先扩展合同再修改 UI，不能假设服务器已有分页行为。
+当前没有会话分页参数、全局 Run 列表 API、原始审计查询 API、Thread 改名/换绑 API。列表数据量增长时，应先扩展合同再修改 UI，不能假设服务器已有分页行为。
 
 ### 8.3 管理接口
 
@@ -342,37 +342,22 @@ Agent body：name、description?、systemPrompt、modelId、enabled?、skillIds?
 
 管理 DTO 不含 latestVersion/latestPublishedVersionId，Thread DTO 不含 agentVersionId。发布接口和 Tool Catalog 接口均已删除。
 
-### 8.4 SSE 事件与错误
+### 8.4 SSE 事件、快照和错误
 
 ```text
+id: 2
 event: run.started
-data: {"type":"run.started","runId":"..."}
+data: {"type":"run.started","runId":"...","seq":2}
 
 ```
 
-每条事件由 `event:`、JSON `data:` 和空行组成。定义位于 [RunEvent](./src/modules/runs/service.ts)，编码位于 [sendEvent](./src/app.ts)。
+定义与查询位于 [events.ts](./src/modules/runs/events.ts)。所有事件含 seq；run.queued 表示已接收，run.started 表示已开始执行，message.delta 为合并文本，run.completed 带最终 text，run.failed 带白名单 error，run.cancelled 表示用户取消。工具和 subtask 生命周期字段继续沿用现有安全展示协议，原始参数、结果与内部异常不进入事件。
 
-| type                                              | 字段             | 意义                                                     |
-| ------------------------------------------------- | ---------------- | -------------------------------------------------------- |
-| `run.started`                                     | runId            | 已创建运行记录                                           |
-| `message.delta`                                   | delta            | 文本片段                                                 |
-| `tool.requested`                                  | toolCallId, tool | 模型已选择工具并建立 requested 审计，不传递参数          |
-| `tool.started`                                    | toolCallId, tool | 工具实际开始执行                                         |
-| `tool.completed`                                  | toolCallId, tool, displayName?, result? | 工具完成；可带经过校验的安全展示摘要，不传原始结果 |
-| `tool.failed`                                     | toolCallId, tool | 工具失败；内部异常只保留在审计                           |
-| `run.completed`                                   | runId            | 成功终态已持久化                                         |
-| `run.failed`                                      | runId, error     | 执行失败；创建前错误可能没有 runId                       |
-| `run.cancelled`                                   | runId            | 取消终态                                                 |
+`GET /v1/runs/:id` 在 REPEATABLE READ 用户事务中读取 `{ id, threadId, status, text, cursor, error?, toolCalls, subtasks }`。会话详情的 runs 同样携带 text、cursor、error 和安全工具／子任务数据。会话列表含可空 activeRun `{ id, status }`。
 
-body 校验发生在开启 SSE 之前，失败可得到 HTTP 400 JSON；后续执行检查在 `flushHeaders()` 后，错误通过 HTTP 200 中的 run.failed 表达。JSON 错误中间件将 AppError 映射到指定状态、ZodError 映射 400、唯一冲突映射 409，其余异常记录日志后返回 500。
+`GET /v1/runs/:id/events?after=N` 每批最多读取 200 个已提交事件，追平后每 250ms 检查后续事件，每 15 秒发送 heartbeat。终态日志发完后关闭连接；写入遇背压即断开该订阅，客户端重取快照恢复。浏览器使用显式 after 查询参数，不依赖 Last-Event-ID 请求头。每批读取都重新通过 RLS 校验归属；非法游标返回 400，越权或不存在返回 404。
 
-Web 按 `toolCallId` 将 requested、running 和终态显示在对应助手消息里，同名并发调用分别更新。Run 取消或失败会将页面仍处于 requested/running 的调用标为已取消；断线或缺失工具结束事件时显示状态未知。已收到的完成和失败状态不会被 Run 终态覆盖。刷新或切换会话后，`GET /v1/threads/:id` 按共同 `run_id` 返回历史 `toolCalls`；包含 id、name、displayName、status 和可选的安全 result，不暴露 arguments、原始 result 或 error_code。
-
-新增 SSE：`subtask.queued/started/completed/failed/cancelled`，载荷为 `subtask: { id, agentId, agentName, task, status, result?, error? }`。工具生命周期事件增加可选 subtaskId。普通失败只给出稳定错误码，不透传内部异常。
-
-会话详情新增 `runs: [{ id, status, error?, createdAt, subtasks }]`；subtasks 包含各自安全 toolCalls。既有 messages.toolCalls 仅返回根执行器的工具。Web 用 Run 归属补齐没有最终助手消息的失败/取消过程；不会将合成展示项写回消息表。
-
-没有事件序号、Last-Event-ID、重放日志或 SSE heartbeat；浏览器和代理不能把这个协议当作支持自动续传的事件订阅服务。实时工具状态仍不支持 SSE 续传，但连接结束后可重新读取 Thread，用已经持久化的最终消息和工具审计恢复历史展示。
+提交接口的请求校验、容量和幂等冲突使用 HTTP JSON 错误。202 仅确认接收，执行结果必须读取快照或终态事件。未知执行错误对外统一为 RUN_FAILED。事务事件日志和草稿随会话保留，删除会话级联清理；活动会话必须先取消任务才能删除。
 
 ## 9. 失败、取消与恢复边界
 
@@ -380,37 +365,24 @@ Web 按 `toolCallId` 将 requested、running 和终态显示在对应助手消�
 
 ```mermaid
 stateDiagram-v2
-  [*] --> running: 事务创建 Run
-  running --> completed: 最终回答与终态保存成功
-  running --> failed: 非中止异常
-  running --> cancelled: 用户取消或断线或超时
-  completed --> [*]
-  failed --> [*]
-  cancelled --> [*]
+  [*] --> queued: 接收并保存
+  queued --> running: 获得运行名额且配置仍可用
+  queued --> cancelled: 用户取消
+  queued --> failed: 排队超时或配置失效或服务中断
+  running --> completed: 最终回答与终态提交
+  running --> cancelled: 用户取消
+  running --> failed: 执行失败或超时或服务中断
 ```
 
-`cancelling` 是 cancel API 的临时响应文字，不是 runs.status 的合法数据库值。
+浏览器断线只关闭订阅，不改变 Run 状态。用户取消运行任务后先返回 cancelling，收尾提交才是终态；取消排队任务会移出队列，之后绝不启动。
 
-| 触发                   | 实现与结果                                                                |
-| ---------------------- | ------------------------------------------------------------------------- |
-| 用户点击停止           | `cancelRun` 找到本进程同用户 controller，abort reason=RUN_CANCELLED       |
-| SSE 连接关闭           | `res.close` → connectionSignal → controller，reason=CLIENT_DISCONNECTED   |
-| 总运行超时             | RUN_TIMEOUT_MS 定时器 abort，最终状态是 cancelled，error_code=RUN_TIMEOUT |
-| 工具请求超时           | MCP defaultToolTimeout；SDK 错误路径决定工具及最终 Run 结果               |
-| 模型/工具执行异常      | 无 abort 时 Run failed；错误 message 截断为 200 字符                      |
-| 当前进程找不到活动 Run | 若 DB 已终态直接返回，否则 `RUN_NOT_ACTIVE_IN_THIS_PROCESS`               |
+### 9.2 页面恢复与进程中断
 
-Agent 停用只在新 Run 启动前检查，不会主动中断已运行的模型。Tool 停用在 MCP 发现与调用时复查；已执行出去的副作用没有自动撤销保证。Skill 停用或删除影响下一次 Run，已开始的运行保留内存内容。模型白名单在每次 Run 装配前检查。
+任务、草稿、安全审计和事件可持久化，但执行配置快照、调度队列、模型状态及 AbortController 仍在单进程内存中。重新登录恢复的是对原任务的观察；进程重启后，旧的排队和运行任务全部标记中断，不恢复队列、不重新调用工具，不接续 LangGraph checkpoint。
 
-### 9.2 当前恢复能力
+数据库会话锁防止正常误启动第二实例；锁连接错误或探测失败时当前进程停止调度并退出。这不是支持网络分区接管的多实例系统，部署必须保持单执行实例，不能依靠锁实现高可用切换。
 
-`activeRuns` 是本进程 Map，不在数据库中保存 AbortController，不支持跨实例广播取消。数据库唯一索引能防止多实例同时占用一个会话，但不能把取消请求路由到正确进程。
-
-当前没有重启时扫描并修复遗留 running Run、任务重试、Worker 接管或 checkpoint 恢复。进程异常退出可能留下 running 记录，进而因唯一索引阻止会话继续运行。关闭钩子也没有显式遍历 activeRuns 完成中止和数据库收尾。
-
-因此 [重建 Run 的 ADR](./docs/adr/0001-rebuild-runs-from-messages.md) 中“失败后取消而非恢复”应理解为设计方向；不能据此声称进程崩溃后数据库状态会自动收敛到 cancelled。
-
-常规错误处理也依赖数据库可写；若终态事务本身失败，数据库状态不保证完成收尾。生产恢复流程目前没有仓库脚本，应先确认故障进程、记录和影响范围，再单独设计维护操作。
+正在运行的任务不因普通 Agent 编辑或停用而自动取消；排队任务出队时复查 Agent 启停。退出登录不取消已接收工作。用户禁用和工具的业务授权仍遵循既有身份及 MCP 边界，本改造不新增实时用户禁用广播机制。
 
 ## 10. 配置、本地启动与构建
 
@@ -427,15 +399,26 @@ Agent 停用只在新 Run 启动前检查，不会主动中断已运行的模型
 | `OPENAI_BASE_URL`           | 必填 URL                      | OpenAI 兼容模型端点                   |
 | `OPENAI_API_KEY`            | 必填非空                      | 模型凭证，只在 Runtime 服务端使用     |
 | `ALLOWED_MODELS`            | 必填，逗号分隔                | 管理表单可选及新 Run 允许的 model ID |
-| `RUN_TIMEOUT_MS`            | 120000                        | 总 Run 中止定时器                     |
+| `RUN_TIMEOUT_MS`            | 120000                        | 普通 Run 执行时限，不含根任务排队                     |
 | `SUBAGENT_MAX_CONCURRENCY` | 3（范围 1–20） | 每 Run 子任务并发上限 |
-| `SUBAGENT_RUN_TIMEOUT_MS` | 600000 | 有子 Agent 的根 Run 总时限 |
+| `SUBAGENT_RUN_TIMEOUT_MS` | 600000 | 有子 Agent 的根 Run 执行时限，不含根任务排队 |
 | `TOOL_TIMEOUT_MS`           | 15000                         | MCP 调用超时                          |
 | `MAX_AGENT_STEPS`           | 8，范围 1–64                  | 转换为 recursionLimit                 |
 | `RUNTIME_DATABASE_TEST_URL` | 可选，仅测试文件读取          | 启用真实 PostgreSQL RLS 集成测试      |
 | `FAKE_OPENAI_PORT`          | 4010，仅假模型脚本读取        | 本地假模型端口                        |
 
 配置要求 ALLOWED_MODELS 原字符串非空，但拆分后不会额外检查数组非空；不要配置成只有逗号或空格。项目并未验证模型供应商确实支持 allowlist 中每个 ID，需通过实际请求确认。
+
+后台新增环境变量（修改后重启生效）：
+
+| 变量 | 默认值 | 用途 |
+| --- | ---: | --- |
+| RUN_MAX_CONCURRENCY | 10 | 全局运行中的根 Run |
+| USER_RUN_MAX_CONCURRENCY | 2 | 每用户运行中的根 Run |
+| RUN_MAX_QUEUED | 20 | 全局排队容量 |
+| USER_RUN_MAX_QUEUED | 2 | 每用户排队容量 |
+| MODEL_MAX_CONCURRENCY | 10 | 进程内模型 HTTP 请求并发 |
+| RUN_QUEUE_TIMEOUT_MS | 1800000 | 根任务最长排队毫秒数，独立于执行时限 |
 
 ### 10.2 从干净环境启动两个项目
 
@@ -466,7 +449,7 @@ ALLOWED_MODELS=test-model \
 corepack pnpm dev
 ```
 
-[scripts/fake-openai-server.ts](./scripts/fake-openai-server.ts) 固定先调用 get_current_time，再返回固定文本，不是通用模型模拟器。测试 Agent 应绑定时间工具；`CANCEL_ME` 会延迟响应用于取消测试。这条路径验证集成逻辑，不验证真实模型质量或供应商兼容性。
+[scripts/fake-openai-server.ts](./scripts/fake-openai-server.ts) 固定先调用 get_current_time，再返回固定文本，不是通用模型模拟器。测试 Agent 应绑定时间工具；`CANCEL_ME` 会延迟响应用于取消测试，`BACKGROUND_STREAM_PROBE` 返回持续分段文本用于断线恢复验收。这条路径验证集成逻辑，不验证真实模型质量或供应商兼容性。
 
 ### 10.3 构建与进程形式
 
@@ -492,6 +475,8 @@ corepack pnpm start
 
 ## 12. 验证与运行维护
 
+后台执行验收（2026-09-14）：Runtime 64 项通过、1 项历史迁移测试跳过；两端类型/Lint/构建、平台 smoke、7项浏览器场景及4项进程故障注入通过。环境、复跑入口和容量边界见 [后台 Run 验收记录](../bioaz-agent-web/docs/background-run-validation.md)。
+
 
 本机切换记录（2026-09-09）：Runtime 0007 与 Web 0003 已通过标准迁移器应用。Runtime 业务表全部清空；Web 2 条 Tool 与 1 个账号逐字段保持原值。迁移前两库备份已在隔离数据库完整恢复，全部表行数匹配。当前本地 Web 登录页及 Runtime readyz 为 200，保留工具通过真实 MCP smoke。
 
@@ -505,7 +490,7 @@ corepack pnpm start
 | runs/service.test.ts | 工具事件、恢复与审计；执行器及数据库替身 |
 | execution/deep-agent-runner.test.ts | MCP 错误归一、绑定失败强制终止；SDK 替身 |
 | execution/subagent-sdk.test.ts | 真实 Deep Agents 图与可控模型：并行上限、排队、上下文隔离、事件归属、取消与失败分级 |
-| subagents.integration.test.ts | 真实 PostgreSQL：可复用关联、直接对话限制、配置快照、失败历史、RLS、断线取消 |
+| subagents.integration.test.ts | 真实 PostgreSQL：可复用关联、直接对话限制、配置快照、失败历史、RLS、用户取消 |
 | admin-deletion.integration.test.ts | 保存即用、同 Thread 配置刷新、失效 Skill、失败 Run 持久化、事务回滚 |
 | rls.integration.test.ts | 跨用户隔离、越权写、Thread Agent 不可改绑、永久删除 |
 | live-migration.integration.test.ts | 完整旧结构升级、授权数据清空和新约束；专用 runtime_migration_test 库 |
@@ -516,4 +501,4 @@ corepack pnpm start
 
 常见错误：AGENT_DIRECT_CHAT_DISABLED 检查直接对话开关；AGENT_SUBAGENT_BINDING_INVALID 检查关联对象状态；AGENT_DISABLED 检查当前定义状态；AGENT_SKILL_BINDING_INVALID 检查本地 Skill 绑定；AGENT_TOOL_BINDING_INVALID 检查 Web 登记与 Registry；MODEL_NOT_ALLOWED 检查当前模型白名单；RUN_ALREADY_EXISTS 检查幂等键和活动 Run；Migration drift 检查已执行迁移是否被修改。
 
-当前没有持久后台队列、多实例取消协调、进程崩溃自动收尾、独立的 Run/审计查询 API、SSE 重放或完整历史配置还原。会话详情只提供工具审计的安全展示子集，不是审计管理接口。readyz 只检查数据库连接，不能替代平台 smoke。
+当前具备单实例后台排队、Run 快照查询、事件重放与启动中断收尾；不支持跨进程接管、重启续跑、完整历史配置还原或原始审计管理页面。readyz 不替代模型和工具 smoke。

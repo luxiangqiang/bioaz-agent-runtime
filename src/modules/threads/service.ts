@@ -32,7 +32,9 @@ export async function listThreads(userId: string) {
     const result = await client.query(
       `SELECT t.id, t.agent_id AS "agentId", t.title,
               t.created_at AS "createdAt", t.updated_at AS "updatedAt",
-              a.name AS "agentName"
+              a.name AS "agentName",
+              (SELECT jsonb_build_object('id',r.id,'status',r.status) FROM runs r
+                WHERE r.thread_id=t.id AND r.status IN ('queued','running') LIMIT 1) AS "activeRun"
          FROM threads t JOIN agent_definitions a ON a.id = t.agent_id
         ORDER BY t.updated_at DESC`,
     );
@@ -42,18 +44,20 @@ export async function listThreads(userId: string) {
 
 // 获取当前会话详细内容，并把同一 Run 的工具审计嵌入对应助手回复。
 export async function getThread(userId: string, threadId: string) {
-  return withUser(userId, async (client) => {
-    const threadResult = await client.query(
-      `SELECT t.id, t.agent_id AS "agentId", t.title,
+  return withUser(
+    userId,
+    async (client) => {
+      const threadResult = await client.query(
+        `SELECT t.id, t.agent_id AS "agentId", t.title,
               t.created_at AS "createdAt", t.updated_at AS "updatedAt",
               a.name AS "agentName"
          FROM threads t JOIN agent_definitions a ON a.id = t.agent_id
         WHERE t.id = $1`,
-      [threadId],
-    );
-    if (!threadResult.rowCount) notFound();
-    const messages = await client.query(
-      `SELECT m.id, m.run_id AS "runId", m.role, m.content,
+        [threadId],
+      );
+      if (!threadResult.rowCount) notFound();
+      const messages = await client.query(
+        `SELECT m.id, m.run_id AS "runId", m.role, m.content,
               m.created_at AS "createdAt",
               CASE
                 WHEN m.role = 'assistant' AND m.run_id IS NOT NULL THEN
@@ -85,19 +89,31 @@ export async function getThread(userId: string, threadId: string) {
          FROM messages m
         WHERE m.thread_id = $1
         ORDER BY m.created_at, m.id`,
-      [threadId],
-    );
-    return {
-      ...threadResult.rows[0],
-      messages: messages.rows,
-      runs: await loadRunHistory(client, threadId),
-    };
-  });
+        [threadId],
+      );
+      return {
+        ...threadResult.rows[0],
+        messages: messages.rows,
+        runs: await loadRunHistory(client, threadId),
+      };
+    },
+    "REPEATABLE READ",
+  );
 }
 
 // 删除当前会话
 export async function deleteThread(userId: string, threadId: string) {
   return withUser(userId, async (client) => {
+    const locked = await client.query(
+      "SELECT id FROM threads WHERE id=$1 FOR UPDATE",
+      [threadId],
+    );
+    if (!locked.rowCount) notFound();
+    const active = await client.query(
+      "SELECT id FROM runs WHERE thread_id=$1 AND status IN ('queued','running')",
+      [threadId],
+    );
+    if (active.rowCount) throw new AppError(409, "THREAD_HAS_ACTIVE_RUN");
     const result = await client.query(
       "DELETE FROM threads WHERE id = $1 RETURNING id",
       [threadId],
